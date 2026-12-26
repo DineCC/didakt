@@ -22,7 +22,7 @@ use ratatui::{
 use ratatui_textarea::TextArea;
 
 use crate::{
-    citation::{CitationStyle, format_set},
+    citation::{CitationStyle, format_ris, format_set},
     paper::Paper,
     projects::ProjectId,
     theme,
@@ -60,7 +60,7 @@ pub(in crate::workspace) struct ExportDialog {
     markdown: Option<NoteExport>,
     step: Step,
     selection: Option<Selection>,
-    formats: Cursor<CitationStyle>,
+    formats: Cursor<ExportFormat>,
     storage: destination::Storage,
     path: TextArea<'static>,
     error: Option<String>,
@@ -139,18 +139,48 @@ impl Workspace {
     }
 }
 
-fn formats() -> Vec<(CitationStyle, Line<'static>)> {
-    let mut rows = Vec::new();
-    for style in CitationStyle::ALL {
-        let suffix = if style == CitationStyle::Bibtex {
-            ".bib"
-        } else {
-            ".txt"
-        };
-        rows.push((style, Line::raw(format!("{}  {suffix}", style.label()))));
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExportFormat {
+    Citation(CitationStyle),
+    Ris,
+}
+
+impl ExportFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Citation(CitationStyle::Bibtex) => "bib",
+            Self::Citation(_) => "txt",
+            Self::Ris => "ris",
+        }
     }
-    rows.sort_by_key(|(style, _)| *style != CitationStyle::Bibtex);
-    rows
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Citation(style) => style.label(),
+            Self::Ris => "RIS",
+        }
+    }
+
+    fn render(self, papers: &[&Paper]) -> String {
+        match self {
+            Self::Citation(style) => format_set(papers, style),
+            Self::Ris => format_ris(papers),
+        }
+    }
+}
+
+fn formats() -> Vec<(ExportFormat, Line<'static>)> {
+    let mut options = CitationStyle::ALL.map(ExportFormat::Citation);
+    options.sort_by_key(|option| *option != ExportFormat::Citation(CitationStyle::Bibtex));
+
+    options
+        .into_iter()
+        .chain([ExportFormat::Ris])
+        .map(|option| {
+            let label = format!("{}  .{}", option.label(), option.extension());
+            (option, Line::raw(label))
+        })
+        .collect()
 }
 
 fn filename(name: &str, fallback: &str, extension: &str) -> String {
@@ -206,11 +236,11 @@ impl ExportDialog {
         self.step = Step::Papers;
     }
 
-    fn style(&self) -> CitationStyle {
+    fn format(&self) -> ExportFormat {
         self.formats
             .selected(&formats())
             .copied()
-            .unwrap_or(CitationStyle::Bibtex)
+            .unwrap_or(ExportFormat::Citation(CitationStyle::Bibtex))
     }
 
     fn back(&mut self) -> bool {
@@ -235,11 +265,7 @@ impl ExportDialog {
         match &self.step {
             Step::Papers => self.step = Step::Format,
             Step::Format => {
-                let extension = if self.style() == CitationStyle::Bibtex {
-                    "bib"
-                } else {
-                    "txt"
-                };
+                let extension = self.format().extension();
                 self.path = field(&filename(&self.name, "bibliography", extension));
                 self.path.select_all();
                 self.step = Step::Path;
@@ -301,7 +327,7 @@ impl ExportDialog {
                     .is_none_or(|selection| selection.includes(paper))
             })
             .collect::<Vec<_>>();
-        format!("{}\n", format_set(&papers, self.style()).trim_end())
+        format!("{}\n", self.format().render(&papers).trim_end())
     }
 
     fn draw_destination(&self, frame: &mut Frame, mut area: Rect) {
@@ -629,22 +655,30 @@ mod tests {
         let input = vec![second.clone(), first.clone(), second.clone()];
         let mut dialog = ExportDialog::new(input, 1, "Alpine / Hydrology");
         assert_eq!(dialog.summary(), "2 papers   1 unresolved");
-        assert_eq!(dialog.style(), CitationStyle::Bibtex);
+        assert_eq!(
+            dialog.format(),
+            ExportFormat::Citation(CitationStyle::Bibtex)
+        );
 
         let directory = tempfile::tempdir().unwrap();
         for (style, _) in formats() {
-            assert_eq!(dialog.style(), style);
+            assert_eq!(dialog.format(), style);
             assert!(!press(&mut dialog, KeyCode::Enter));
+
             let name = value(&dialog.path);
-            assert!(name.starts_with("alpine-hydrology."));
-            assert_eq!(name.ends_with(".bib"), style == CitationStyle::Bibtex);
+            let extension = match style {
+                ExportFormat::Citation(CitationStyle::Bibtex) => "bib",
+                ExportFormat::Citation(_) => "txt",
+                ExportFormat::Ris => "ris",
+            };
+            assert_eq!(name, format!("alpine-hydrology.{extension}"));
 
             let path = directory.path().join(style.label());
             assert!(dialog.paste(path.to_str().unwrap()));
             assert!(!press(&mut dialog, KeyCode::Enter));
             assert!(matches!(dialog.step, Step::Saved), "{:?}", dialog.error);
 
-            let expected = format_set(&[&second, &first], style);
+            let expected = style.render(&[&second, &first]);
             assert_eq!(
                 std::fs::read_to_string(path).unwrap().trim_end(),
                 expected.trim_end()
@@ -653,6 +687,49 @@ mod tests {
             dialog.step = Step::Format;
             press(&mut dialog, KeyCode::Down);
         }
+    }
+
+    #[test]
+    fn ris_selection_survives_cancel_and_replaces_only_on_confirmation() {
+        let papers = vec![
+            paper("First", NonZeroU32::MIN),
+            paper("Second", NonZeroU32::new(2).unwrap()),
+        ];
+        let mut dialog = ExportDialog::new(papers, 0, "Survey");
+        dialog.select_project_papers();
+        press(&mut dialog, KeyCode::End);
+        press(&mut dialog, KeyCode::Char(' '));
+        press(&mut dialog, KeyCode::Enter);
+        press(&mut dialog, KeyCode::End);
+
+        for (width, height) in [(120, 28), (58, 18)] {
+            let backend = ratatui::backend::TestBackend::new(width, height);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal.draw(|frame| dialog.draw(frame)).unwrap();
+            let screen = terminal.backend().to_string();
+            assert!(screen.contains("RIS  .ris"), "{screen}");
+            assert!(screen.contains("BibTeX  .bib"), "{screen}");
+        }
+
+        press(&mut dialog, KeyCode::Enter);
+        assert_eq!(value(&dialog.path), "survey.ris");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("survey.ris");
+        std::fs::write(&path, "original").unwrap();
+        assert!(dialog.paste(path.to_str().unwrap()));
+        press(&mut dialog, KeyCode::Enter);
+        assert!(matches!(dialog.step, Step::Replace(_)));
+        press(&mut dialog, KeyCode::Esc);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+
+        press(&mut dialog, KeyCode::Enter);
+        press(&mut dialog, KeyCode::Char('y'));
+        assert!(matches!(dialog.step, Step::Saved));
+        let output = std::fs::read_to_string(path).unwrap();
+        assert_eq!(output.matches("TY  - ").count(), 1);
+        assert!(output.contains("TI  - Second\n"));
+        assert!(output.contains("UR  - https://arxiv.org/abs/2611.34934v2\n"));
+        assert!(output.ends_with("ER  -\n"));
     }
 
     #[test]
