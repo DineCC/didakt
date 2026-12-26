@@ -28,6 +28,7 @@ pub(super) struct Entry {
     pub source: Source,
     pub modified: OffsetDateTime,
     pub text: String,
+    pub(super) references: Option<super::excerpt::ReferenceExcerpt>,
     searchable: String,
     subjects: BTreeSet<&'static str>,
 }
@@ -72,6 +73,7 @@ impl Entry {
             title,
             source,
             modified,
+            references: super::excerpt::ReferenceExcerpt::parse(&text),
             text,
             searchable,
             subjects: BTreeSet::new(),
@@ -266,6 +268,120 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::{projects::ProjectCommand, theme};
+
+    fn notebook(text: String) -> Entry {
+        let project = Projects::default()
+            .apply(ProjectCommand::Create {
+                name: "Survey".into(),
+                papers: vec![],
+            })
+            .unwrap();
+
+        Entry::new(
+            "Survey".into(),
+            Source::Notebook(project),
+            OffsetDateTime::UNIX_EPOCH,
+            text,
+        )
+    }
+
+    #[test]
+    fn all_notes_searches_hidden_destinations_but_only_highlights_visible_matches() {
+        let destination = "didakt://arxiv/2610.90001/v1?p=7";
+        let query = "?p=7";
+
+        for (body, expected) in [
+            (format!("[Orbit]({destination})"), "Overview"),
+            ("Orbit ?p=7".to_owned(), "Orbit ?p=7"),
+            (format!("[Orbit][ref]\n\n[ref]: {destination}"), "Overview"),
+            (
+                format!("[ref]:\n  {destination}\n\n[Orbit][ref]"),
+                "Overview",
+            ),
+        ] {
+            let entry = notebook(format!("Overview\n\n{body}"));
+
+            assert!(entry.matches(query, Kind::All, None, None));
+            let excerpt = entry.excerpt(query, 40);
+            assert_eq!(excerpt.to_string(), expected);
+            if expected == "Overview" {
+                assert_eq!(excerpt.style, theme::muted());
+            } else {
+                assert!(excerpt.spans.iter().any(|span| {
+                    span.content == query && span.style.fg == Some(theme::ATTENTION)
+                }));
+            }
+
+            let label = entry.excerpt("orbit", 8);
+            assert!(label.width() <= 8);
+            assert!(label.spans.iter().any(|span| {
+                span.content == "Orbit" && span.style.fg == Some(theme::ATTENTION)
+            }));
+        }
+    }
+
+    #[test]
+    fn all_notes_keeps_literal_link_hits_with_and_without_reference_definitions() {
+        let link = "[Orbit](didakt://arxiv/2610.90001/v1?p=7)";
+        for literal in [
+            format!("`{link}`"),
+            format!(r"\{link}"),
+            format!("~~{link}~~"),
+        ] {
+            for definition in ["", "\n\n[ref]: https://example.org"] {
+                let entry = notebook(format!("Overview\n\n{literal}{definition}"));
+                let excerpt = entry.excerpt("?p=7", 60);
+                assert!(excerpt.to_string().contains(link));
+                assert!(excerpt.spans.iter().any(|span| {
+                    span.content == "?p=7" && span.style.fg == Some(theme::ATTENTION)
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn all_notes_keeps_visible_task_and_external_link_hits_with_reference_definitions() {
+        for (line, query) in [
+            ("- [x] Reviewed", "[x]"),
+            ("- [ ] Pending", "[ ]"),
+            ("[Manual](https://example.org/path?view=7)", "?view=7"),
+        ] {
+            for definition in ["", "\n\n[ref]: https://example.org"] {
+                let entry = notebook(format!("Overview\n\n{line}{definition}"));
+                let excerpt = entry.excerpt(query, 24);
+                assert!(excerpt.width() <= 24);
+                assert!(excerpt.spans.iter().any(|span| {
+                    span.content == query && span.style.fg == Some(theme::ATTENTION)
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn all_notes_does_not_reparse_reference_labels_as_active_sources() {
+        let literal = "[Orbit](didakt://arxiv/2610.90001/v1?p=7)";
+        let destination = "didakt://arxiv/2610.90001/v1?p=8";
+        for label in [
+            format!("`{literal}`"),
+            literal.replace("[Orbit]", r"\[Orbit\]"),
+        ] {
+            let entry = notebook(format!(
+                "Overview\n\n[{label}][ref] and [Survey]({destination})\n\n[ref]: {destination}"
+            ));
+
+            let excerpt = entry.excerpt("?p=7", 80);
+            assert!(excerpt.to_string().contains(literal));
+            assert!(
+                excerpt.spans.iter().any(|span| {
+                    span.content == "?p=7" && span.style.fg == Some(theme::ATTENTION)
+                })
+            );
+            assert_eq!(entry.excerpt("?p=8", 80).to_string(), "Overview");
+            assert!(entry.excerpt("survey", 80).to_string().contains("Survey"));
+        }
+    }
 
     #[test]
     fn all_notes_inherits_fields_without_merging_provider_subscriptions() {
