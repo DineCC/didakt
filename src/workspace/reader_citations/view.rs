@@ -2,7 +2,6 @@ use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Stylize,
     text::{Line, Span},
     widgets::{Paragraph, Wrap},
 };
@@ -15,7 +14,13 @@ use crate::{
     paper::PaperId,
     scrollbar::ListRows,
     theme,
-    workspace::text::{search_paste, truncate, wrapped_excerpt},
+    workspace::{
+        discovery::view::draw_loading_papers,
+        library::row::{Selection, metadata_line},
+        pdf_loading::PdfLoading,
+        terminal_icons,
+        text::{search_paste, truncate, wrapped_excerpt},
+    },
 };
 
 pub(super) struct Hit {
@@ -43,6 +48,7 @@ impl Panel {
         mut area: Rect,
         focused: bool,
         source: Option<&PaperId>,
+        loading: &PdfLoading,
     ) {
         let mut hits = self.hits.borrow_mut();
         hits.clear();
@@ -50,7 +56,32 @@ impl Panel {
 
         let paper_level = results.provider == Some(super::Provider::OpenAlex)
             && source.is_some_and(|id| id.version().is_some());
-        self.controls(frame, &mut area, &mut hits, paper_level);
+        let pending = matches!(results.state, State::Initial | State::Pending(_));
+        let loading_more = pending && results.next.is_some();
+        if loading_more && !area.is_empty() {
+            // Keep progress visible even when the list is scrolled away from its tail.
+            area.height = area.height.saturating_sub(1);
+            let row = Rect::new(area.x, area.bottom(), area.width, 1);
+            draw_loading_papers(frame, row, loading, true);
+        }
+        let message = results.message(self.incoming);
+        if !pending || area.height > 1 {
+            let status_rows = match message.as_deref() {
+                None => 0,
+                Some(text) if Span::raw(text).width() <= usize::from(area.width) => 1,
+                Some(_) => 3,
+            };
+            let details = u16::from(results.provider.is_some())
+                + u16::from(results.cached_age.is_some())
+                + u16::from(self.notice.is_some())
+                + status_rows;
+            self.controls(frame, &mut area, &mut hits, paper_level, details);
+        }
+        if pending && !loading_more {
+            draw_loading_papers(frame, area, loading, false);
+            results.scroll.borrow_mut().clear_geometry();
+            return;
+        }
 
         if results.provider.is_some() && area.height > 1 {
             let summary = results.summary(area.width);
@@ -72,11 +103,12 @@ impl Panel {
                 take_line(&mut area),
             );
         }
-        if area.height > 6 {
+        // Leave enough room for grouped titles before adding a decorative gap.
+        if area.height > MIN_SERIES_HEIGHT {
             take_line(&mut area);
         }
 
-        if let Some(message) = results.message(self.incoming) {
+        if let Some(message) = message {
             let reserve = u16::from(results.count() > 0);
             let height = area.height.saturating_sub(reserve).min(3);
             let status = Rect { height, ..area };
@@ -96,7 +128,14 @@ impl Panel {
         }
     }
 
-    fn controls(&self, frame: &mut Frame, area: &mut Rect, hits: &mut Vec<Hit>, paper_level: bool) {
+    fn controls(
+        &self,
+        frame: &mut Frame,
+        area: &mut Rect,
+        hits: &mut Vec<Hit>,
+        paper_level: bool,
+        details: u16,
+    ) {
         let mut line = take_line(area);
         let full_tab_width = "References   Cited by   OpenAlex".len();
         let compact = paper_level && usize::from(line.width) < full_tab_width;
@@ -122,42 +161,52 @@ impl Panel {
         }
 
         if area.height > 1 {
-            let mut label = if self.only() {
-                "[x] Readable only"
-            } else {
-                "[ ] Readable only"
-            };
-            if compact {
-                label = label.trim_end_matches(" only");
+            let full_scope = "OpenAlex  Paper-level";
+            let separate_scope = paper_level
+                && usize::from(line.width) < "OpenAlex".len()
+                && usize::from(area.width) >= full_scope.len();
+            // Reserve the checkbox, optional scope, feedback and one result before spacing.
+            let required = 2 + u16::from(separate_scope) + details;
+            if area.height > required {
+                take_line(area);
             }
 
+            let label = Line::from(vec![
+                terminal_icons::checkbox(self.only()),
+                Span::raw("Available PDF"),
+            ]);
             let mut bounds = take_line(area);
             if let Some(provider) = self.current().provider {
                 let name = provider_name(provider);
-                let available = usize::from(bounds.width).saturating_sub(label.len() + 1);
+                let inset = bounds.width.min(label.width() as u16 + 1);
+                let mut caption_area = Rect {
+                    x: bounds.x + inset,
+                    width: bounds.width - inset,
+                    ..bounds
+                };
                 let caption = if !paper_level {
                     name
-                } else if available >= "OpenAlex  Paper-level".len() {
-                    "OpenAlex  Paper-level"
+                } else if usize::from(caption_area.width) >= full_scope.len() {
+                    full_scope
+                } else if usize::from(line.width) >= name.len() {
+                    frame.render_widget(Line::styled(name, theme::muted()).right_aligned(), line);
+                    "Paper-level"
+                } else if separate_scope && area.height > 1 {
+                    caption_area = take_line(area);
+                    full_scope
                 } else {
-                    if usize::from(line.width) >= name.len() {
-                        frame.render_widget(
-                            Line::styled(name, theme::muted()).right_aligned(),
-                            line,
-                        );
-                    }
                     "Paper-level"
                 };
 
-                if caption.len() <= available {
+                if caption.len() <= usize::from(caption_area.width) {
                     frame.render_widget(
                         Line::styled(caption, theme::muted()).right_aligned(),
-                        bounds,
+                        caption_area,
                     );
                 }
             }
-            bounds.width = bounds.width.min(label.len() as u16);
-            frame.render_widget(Line::styled(label, theme::title(self.only())), bounds);
+            bounds.width = bounds.width.min(label.width() as u16);
+            frame.render_widget(label.style(theme::title(true)), bounds);
             hits.push(Hit {
                 area: bounds,
                 target: Target::Key(KeyCode::Char(' ')),
@@ -203,7 +252,7 @@ impl Results {
 
     fn message(&self, incoming: bool) -> Option<String> {
         match &self.state {
-            State::Initial | State::Pending(_) => Some("Loading…".into()),
+            State::Initial | State::Pending(_) => None,
             State::Unsupported(reason) | State::Failed(reason) => Some(reason.clone()),
             State::Loaded if self.rows.is_empty() && !self.incomplete() => Some(if incoming {
                 "No citing papers found".into()
@@ -223,7 +272,7 @@ impl Results {
 
         // Reserve the longest status, its spacing and a scrollbar beside each version.
         let status_width = "     Unchecked".len() + 1;
-        let series = if area.height >= 9 && area.width >= 22 {
+        let series = if area.height >= MIN_SERIES_HEIGHT && area.width >= 22 {
             series::shared_titles(&papers, usize::from(area.width) - status_width)
         } else {
             vec![None; papers.len()]
@@ -268,23 +317,24 @@ impl Results {
                 draw_heading(frame, &mut body, entry, papers[index]);
             }
             let mut bounds = body;
+            let selection = Selection::new(selected, focused);
             if let Some(&row) = self.filtered.get(index) {
-                draw_title(frame, &mut body, &titles[index], selected, focused);
-                if body.height > 0 {
-                    draw_metadata(
-                        frame,
-                        take_line(&mut body),
-                        &self.rows[row],
-                        group,
-                        selected,
-                    );
+                for title in &titles[index] {
+                    let line = Line::styled(format!("  {title}"), selection.title());
+                    frame.render_widget(line, take_line(&mut body));
                 }
+                if body.height > 0 {
+                    draw_metadata(frame, take_line(&mut body), &self.rows[row], group);
+                }
+                bounds.height = body.y - bounds.y;
+                selection.draw(frame, bounds);
             } else if let Some(action) = tail {
-                let line = theme::choice_line(Line::from(action), selected, focused);
-                frame.render_widget(line, take_line(&mut body));
+                bounds = take_line(&mut body);
+                if !self.draw_action(frame, bounds, action, selected, focused) {
+                    break;
+                }
             }
 
-            bounds.height = body.y - bounds.y;
             let label_visible = match titles.get(index) {
                 Some(lines) => title_visible(lines, bounds),
                 None => bounds.width > 2,
@@ -301,8 +351,59 @@ impl Results {
         }
         scroll.draw(frame, area, geometry, start, focused);
     }
+
+    fn next_batch(&self) -> Option<usize> {
+        use crate::openalex::CITATION_PAGE_SIZE;
+
+        // Indexed pages advance before deduplication and PDF filtering.
+        let offset = self.next?.checked_sub(1)?.checked_mul(CITATION_PAGE_SIZE)?;
+        let remaining = self.total?.saturating_sub(offset);
+        (remaining > 0).then_some(remaining.min(CITATION_PAGE_SIZE))
+    }
+
+    fn draw_action(
+        &self,
+        frame: &mut Frame,
+        row: Rect,
+        action: &str,
+        selected: bool,
+        focused: bool,
+    ) -> bool {
+        let retry = matches!(self.state, State::Failed(_));
+        let key = if retry { "↵" } else { "+" };
+        let label = match self.next_batch() {
+            Some(count) if !retry => format!("{action} (+{count})"),
+            _ => action.to_owned(),
+        };
+
+        let active = selected && focused;
+        let mut line = if active {
+            theme::keycap_action(key, &label, theme::primary_action())
+        } else if retry && !selected {
+            Line::styled(format!("    {action}"), theme::muted())
+        } else {
+            theme::shortcuts(&[(key, &label)])
+        };
+        let width = usize::from(row.width.saturating_sub(2));
+        if line.width() > width {
+            let short = if !retry && width < action.len() {
+                "More"
+            } else {
+                action
+            };
+            if width < short.len() {
+                return false;
+            }
+            line = Line::styled(short, theme::active_tab(active));
+        }
+        line.spans.insert(0, Span::raw("  "));
+        Selection::new(selected, focused).draw(frame, row);
+        frame.render_widget(line, row);
+        true
+    }
 }
 
+const MIN_SERIES_HEIGHT: u16 = 9;
 const HEADER_ROWS: u16 = 3;
 
 fn wrap_titles(
@@ -349,14 +450,7 @@ fn draw_heading(frame: &mut Frame, body: &mut Rect, entry: SeriesTitle<'_>, pape
     let name = truncate(&search_paste(entry.name), width);
     frame.render_widget(Line::styled(name, theme::title(true)), take_line(body));
 
-    let mut byline = search_paste(&paper.authors[0]);
-    if let Some(date) = paper.published_at {
-        byline.push_str(&format!(", {}", date.year()));
-    }
-    frame.render_widget(
-        Line::styled(truncate(&byline, width), theme::muted()),
-        take_line(body),
-    );
+    frame.render_widget(byline(paper, width), take_line(body));
     take_line(body);
 }
 
@@ -369,25 +463,12 @@ fn title_visible(lines: &[String], bounds: Rect) -> bool {
     })
 }
 
-fn draw_title(frame: &mut Frame, body: &mut Rect, lines: &[String], selected: bool, focused: bool) {
-    let label = lines.first().map_or("", String::as_str);
-    let first = theme::choice_line(Line::from(label), selected, focused);
-    let style = first.style;
-    frame.render_widget(first, take_line(body));
-
-    if let Some(rest) = lines.get(1) {
-        let line = Line::styled(format!("  {rest}"), style);
-        frame.render_widget(line, take_line(body));
-    }
+fn byline(paper: &Paper, width: usize) -> Line<'static> {
+    let year = paper.published_at.map(|date| date.year().to_string());
+    metadata_line(paper, None, year, "Unknown author", width, None)
 }
 
-fn draw_metadata(
-    frame: &mut Frame,
-    area: Rect,
-    row: &CitationRow,
-    group: Option<SeriesTitle<'_>>,
-    selected: bool,
-) {
+fn draw_metadata(frame: &mut Frame, area: Rect, row: &CitationRow, group: Option<SeriesTitle<'_>>) {
     let status = match row.availability {
         CitationAvailability::Readable if readable(row) => "Readable",
         CitationAvailability::Unchecked => "Unchecked",
@@ -408,23 +489,9 @@ fn draw_metadata(
     line.push_span(Span::styled(status, style));
 
     if group.is_none() {
-        let author = row
-            .paper
-            .authors
-            .first()
-            .map(String::as_str)
-            .unwrap_or_default();
-        let year = row
-            .paper
-            .published_at
-            .map(|date| date.year().to_string())
-            .unwrap_or_default();
-        let details = format!("  {year}  {}", search_paste(author));
+        line.push_span("  ");
         let width = usize::from(area.width).saturating_sub(line.width());
-        line.push_span(Span::styled(truncate(&details, width), theme::muted()));
-    }
-    if selected {
-        line = line.bg(theme::SELECTION);
+        line.extend(byline(&row.paper, width).spans);
     }
     frame.render_widget(line, area);
 }
