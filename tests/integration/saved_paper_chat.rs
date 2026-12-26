@@ -503,6 +503,102 @@ fn failed_chat_write_can_be_retried_without_duplicating_a_turn() {
 }
 
 #[test]
+fn save_retries_failed_position_and_chat_on_the_same_bookmark() {
+    retry_position_and_chat(false);
+}
+
+#[test]
+fn save_skips_failed_position_on_an_identical_replacement_bookmark() {
+    retry_position_and_chat(true);
+}
+
+fn retry_position_and_chat(replace: bool) {
+    let profile = TestProfile::new();
+    let paper = profile.paper(1);
+    profile.save_record(&paper);
+    let original = completed_turn(QUESTION, ANSWER, 1);
+    let storage = profile.storage();
+    storage
+        .checkpoint(&paper.id, std::slice::from_ref(&original))
+        .unwrap();
+
+    let (mut workspace, requests) = profile.workspace();
+    open(&mut workspace, &paper);
+    wait_for_screen(&mut workspace, "measured signal");
+
+    let library_lock = profile.library_dir().join(".lock");
+    let chat_lock = profile.transcript_path(&paper.id).with_file_name(".lock");
+    for lock in [&library_lock, &chat_lock] {
+        fs::remove_file(lock).unwrap();
+        fs::create_dir(lock).unwrap();
+    }
+
+    let local = completed_turn("What changed?", "New observation.", 1);
+    ask(&mut workspace, &local.question);
+    answer(&requests, "New observation.", 1);
+    wait_for_screen(&mut workspace, "Could not save chat");
+
+    prefix(&mut workspace, 'p');
+    press(&mut workspace, KeyCode::Right, KeyModifiers::NONE);
+    super::pdf_screen::wait_for_page(&mut workspace, SCREEN_WIDTH, SCREEN_HEIGHT, "2/3");
+    workspace.record_pdf_presentation();
+    wait_for_screen(&mut workspace, "Could not save reading position");
+
+    fs::remove_dir(library_lock).unwrap();
+    fs::remove_dir(chat_lock).unwrap();
+    let writer = Library::new(profile.library_dir());
+    if replace {
+        writer.remove(&paper.id).unwrap();
+        profile.save_record(&paper);
+    }
+
+    save(&mut workspace);
+    drop(workspace);
+    assert_eq!(storage.load(&paper.id).unwrap(), [original, local]);
+    let expected_page = if replace { 1 } else { 2 };
+    assert_eq!(
+        writer.load().unwrap().position(&paper.id).unwrap().page,
+        expected_page
+    );
+}
+
+#[test]
+fn explicit_save_after_removal_preserves_the_other_windows_replacement() {
+    recover_chat_with_replacement(save);
+}
+
+#[test]
+fn note_save_after_removal_preserves_the_other_windows_replacement() {
+    recover_chat_with_replacement(save_paper_note);
+}
+
+fn recover_chat_with_replacement(recover: fn(&mut Workspace)) {
+    let profile = TestProfile::new();
+    let paper = profile.paper(1);
+    let (mut workspace, original, local) = answer_after_removal(&profile, &paper);
+
+    let writer = Library::new(profile.library_dir());
+    let mut replacement = paper.clone();
+    replacement.title = "Independent metadata".into();
+    let position = ReadingPosition {
+        page: 2,
+        pdf_scroll_row: 7,
+        pdf_scroll_page_rows: 40,
+    };
+    let saved = writer.save(replacement, position).unwrap();
+
+    recover(&mut workspace);
+    let storage = profile.storage();
+    wait_for(&mut workspace, |_| {
+        storage.load(&paper.id).unwrap().len() == 2
+    });
+    drop(workspace);
+
+    assert_eq!(writer.load().unwrap().entries(), &[saved]);
+    assert_eq!(storage.load(&paper.id).unwrap(), [original, local]);
+}
+
+#[test]
 fn saving_a_note_after_removal_checkpoints_the_unsaved_answer() {
     let profile = TestProfile::new();
     let paper = profile.paper(1);
