@@ -81,7 +81,7 @@ pub(super) struct Document {
     autosave_at: Option<Instant>,
     preview: RefCell<Preview>,
     sources: Option<Sources>,
-    open_after_save: Option<SourceLink>,
+    navigation_after_save: Option<Navigation>,
 }
 
 pub(super) struct Sources {
@@ -142,7 +142,8 @@ enum JobKind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SaveIntent {
     Autosave,
-    Save,
+    Retry,
+    Navigate,
     Exit,
 }
 
@@ -240,7 +241,7 @@ impl Notebook {
                 SourceLink::parse_destination(link).is_some()
             })),
             sources: None,
-            open_after_save: None,
+            navigation_after_save: None,
         });
         self.visible = true;
         self.load();
@@ -286,7 +287,7 @@ impl Notebook {
                 || self
                     .document
                     .as_ref()
-                    .is_some_and(|doc| doc.open_after_save.is_some())
+                    .is_some_and(|doc| doc.navigation_after_save.is_some())
         })
     }
 
@@ -385,6 +386,8 @@ impl Notebook {
                     if changed {
                         doc.record_edit();
                     }
+                } else if doc.edit_from_list {
+                    return Navigation::Close;
                 } else {
                     self.save(SaveIntent::Exit);
                 }
@@ -592,25 +595,32 @@ impl Notebook {
         });
     }
 
-    pub(super) fn save_before_opening_source(&mut self, source: &SourceLink) -> bool {
-        let Some(doc) = self.document.as_mut().filter(|doc| doc.edit.is_some()) else {
-            return false;
-        };
-        if self.job.is_none() && !doc.dirty() {
-            return false;
+    pub(super) fn save_before_leaving(&mut self, navigation: Navigation) -> Navigation {
+        if !matches!(navigation, Navigation::Close | Navigation::OpenSource(_)) {
+            return navigation;
         }
 
-        // A citation can open before the autosave deadline.
-        doc.open_after_save = Some(source.clone());
-        self.save(SaveIntent::Save);
-        true
+        if self.is_editing() && self.editor_blocked() {
+            return Navigation::Stay;
+        }
+
+        let Some(doc) = self.document.as_mut().filter(|doc| doc.edit.is_some()) else {
+            return navigation;
+        };
+        if self.job.is_none() && !doc.dirty() {
+            return navigation;
+        }
+
+        doc.navigation_after_save = Some(navigation);
+        self.save(SaveIntent::Navigate);
+        Navigation::Stay
     }
 
-    pub(super) fn take_saved_source(&mut self) -> Option<SourceLink> {
+    pub(super) fn take_saved_navigation(&mut self) -> Option<Navigation> {
         if self.job.is_some() {
             return None;
         }
-        self.document.as_mut()?.open_after_save.take()
+        self.document.as_mut()?.navigation_after_save.take()
     }
 
     pub(super) fn ready_to_leave(&mut self) -> bool {
@@ -667,7 +677,7 @@ impl Notebook {
 
     fn save(&mut self, intent: SaveIntent) {
         if let Some(job) = &mut self.job {
-            // Apply a retry, source navigation or Back to the latest draft after the current write finishes.
+            // Apply a retry or navigation to the latest draft after the current write finishes.
             if let JobKind::BackgroundSave { next } = &mut job.kind
                 && *next != Some(SaveIntent::Exit)
                 && intent != SaveIntent::Autosave
@@ -686,7 +696,7 @@ impl Notebook {
             self.load();
             return;
         }
-        if intent != SaveIntent::Save && !doc.dirty() {
+        if intent != SaveIntent::Retry && !doc.dirty() {
             if exit {
                 doc.finish_edit();
             }
@@ -696,7 +706,7 @@ impl Notebook {
         let baseline = doc.baseline.clone();
         let text = doc.text();
         let path = doc.path.clone();
-        let kind = if !exit && doc.open_after_save.is_none() {
+        let kind = if !exit && doc.navigation_after_save.is_none() {
             JobKind::BackgroundSave { next: None }
         } else {
             JobKind::Blocking
@@ -1130,7 +1140,7 @@ impl Notebook {
                 if let Some(doc) = self.document.as_mut().filter(|doc| doc.edit.is_some()) {
                     doc.typing = true;
                 }
-                self.save(SaveIntent::Save);
+                self.save(SaveIntent::Retry);
             }
             Control::Recover => self.recover(),
             Control::Insert => return Navigation::Insert,
@@ -1200,7 +1210,7 @@ impl Document {
 
     fn finish_edit(&mut self) {
         self.edit = None;
-        self.open_after_save = None;
+        self.navigation_after_save = None;
         self.edit_from_list = false;
         self.typing = false;
         self.autosave_at = None;
@@ -1328,7 +1338,7 @@ impl Document {
 
     fn fail(&mut self, message: String) {
         self.sources = None;
-        self.open_after_save = None;
+        self.navigation_after_save = None;
         self.feedback = Some(message);
         self.failed = true;
         self.autosave_at = None;
@@ -1870,7 +1880,7 @@ mod tests {
         assert_eq!(editor.source(), "a\nalpha beta gamma xdelta\nc");
     }
 
-    fn editing_notebook(library: &TempDir) -> (Notebook, ProjectId) {
+    fn open_notebook(library: &TempDir) -> (Notebook, ProjectId) {
         let project = Projects::default()
             .apply(ProjectCommand::Create {
                 name: "Notebook fixture".into(),
@@ -1884,14 +1894,14 @@ mod tests {
             name: "Notebook fixture".into(),
         }));
         finish_job(&mut notebook);
-        notebook.keyboard(KeyCode::Char('e').into());
         (notebook, project)
     }
 
     #[test]
     fn successful_preview_supersedes_an_older_cache_miss_for_that_edition_only() {
         let library = TempDir::new().unwrap();
-        let (mut notebook, _) = editing_notebook(&library);
+        let (mut notebook, _) = open_notebook(&library);
+        notebook.keyboard(KeyCode::Char('e').into());
         assert!(
             notebook.paste(
                 "[first](didakt://arxiv/2501.01234/v1) [next](didakt://arxiv/2501.01234/v2)"
@@ -1927,30 +1937,73 @@ mod tests {
 
     #[test]
     fn typing_and_escape_during_autosave_commit_the_newest_draft() {
+        check_back_during_autosave(false, " New text during autosave.");
+        check_back_during_autosave(true, " New text during autosave.");
+    }
+
+    #[test]
+    fn back_from_the_list_does_not_repeat_a_completed_autosave() {
+        check_back_during_autosave(true, "");
+    }
+
+    fn check_back_during_autosave(from_list: bool, extra: &str) {
         let library = TempDir::new().unwrap();
-        let (mut notebook, project) = editing_notebook(&library);
+        let (mut notebook, project) = open_notebook(&library);
         let path = store::path(library.path(), project);
+
+        if from_list {
+            notebook.edit_from_list();
+        } else {
+            notebook.keyboard(KeyCode::Char('e').into());
+        }
         assert!(notebook.paste("First draft."));
 
         let deadline = notebook.document.as_ref().unwrap().autosave_at.unwrap();
         assert!(!notebook.poll(deadline - Duration::from_nanos(1)));
         assert!(notebook.poll(deadline));
-        assert!(notebook.paste(" New text during autosave."));
-        notebook.keyboard(KeyCode::Esc.into());
-        finish_job(&mut notebook);
+        if !extra.is_empty() {
+            assert!(notebook.paste(extra));
+        }
 
-        assert!(!notebook.is_editing());
+        let back = notebook.keyboard(KeyCode::Esc.into());
+        assert!(matches!(
+            notebook.save_before_leaving(back),
+            Navigation::Stay
+        ));
+        assert!(notebook.take_saved_navigation().is_none());
+
+        wait_for_job_result(&mut notebook);
+        if extra.is_empty() {
+            assert!(notebook.job.is_none(), "Back scheduled a redundant write");
+        } else {
+            finish_job(&mut notebook);
+        }
+
+        if from_list {
+            assert!(matches!(
+                notebook.take_saved_navigation(),
+                Some(Navigation::Close)
+            ));
+        } else {
+            assert!(notebook.take_saved_navigation().is_none());
+            assert!(!notebook.is_editing());
+        }
         assert_eq!(
             fs::read_to_string(path).unwrap(),
-            "First draft. New text during autosave."
+            format!("First draft.{extra}")
         );
     }
 
     fn finish_job(notebook: &mut Notebook) {
-        let deadline = Instant::now() + Duration::from_secs(5);
         while notebook.job.is_some() {
+            wait_for_job_result(notebook);
+        }
+    }
+
+    fn wait_for_job_result(notebook: &mut Notebook) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !notebook.poll(Instant::now()) {
             assert!(Instant::now() < deadline, "notebook worker did not finish");
-            notebook.poll(Instant::now());
             thread::sleep(Duration::from_millis(5));
         }
     }
