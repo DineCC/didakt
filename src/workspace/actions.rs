@@ -11,7 +11,7 @@ use ratatui::{
 use super::{notebook::ReaderAction, notebook_sources::SourceLink};
 use crate::{
     paper::{Paper, PaperId},
-    scrollbar::{ListRows, ListScroll, Scroll},
+    scrollbar::{ListRows, ListScroll, Scroll, clamp_selection},
     theme,
 };
 
@@ -169,11 +169,33 @@ impl Menu {
         }
     }
 
+    fn focus_visible_command(&mut self) {
+        let scroll = self.scroll.get_mut();
+        let window = scroll.start()..scroll.visible_end(self.commands.len());
+        let nearest = clamp_selection(self.selected, &window);
+
+        // A compact viewport can contain only disabled rows. Keep an anchor for Up/Down.
+        self.selected = window
+            .filter(|&index| self.commands[index].enabled())
+            .min_by_key(|index| index.abs_diff(nearest))
+            .unwrap_or(nearest);
+        scroll.reveal_selection();
+    }
+
     fn handle(&mut self, event: Event, screen: Rect) -> Option<Outcome> {
+        let (_, inner) = self.layout(screen);
+        let area = self.list_area(inner);
+        let body = ListRows::single_lines(self.commands.len(), area.height).body(area);
+        // The focus marker and its space occupy the first two columns.
+        let label_visible = body.width > 2 && body.height > 0;
+
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                 KeyCode::Esc => return Some(Outcome::Cancel),
-                KeyCode::Enter => return Some(Outcome::Run(self.commands[self.selected])),
+                KeyCode::Enter if label_visible => {
+                    let command = self.commands[self.selected];
+                    return command.enabled().then_some(Outcome::Run(command));
+                }
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.scroll.get_mut().reveal_selection();
                     if let Some(previous) = self.commands[..self.selected]
@@ -196,21 +218,19 @@ impl Menu {
                 _ => {}
             },
             Event::Mouse(mouse) => {
-                let (_, inner) = self.layout(screen);
-                let area = self.list_area(inner);
                 let scroll = self.scroll.get_mut();
                 if scroll.wheel(mouse) {
+                    self.focus_visible_command();
                     return None;
                 }
                 if let Some(update) = scroll.mouse(mouse) {
                     if let Scroll::To(_) = update {
-                        scroll.keep_viewport();
+                        self.focus_visible_command();
                     }
                     return None;
                 }
-                let geometry = ListRows::single_lines(self.commands.len(), area.height);
-                let body = geometry.body(area);
-                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                if label_visible
+                    && mouse.kind == MouseEventKind::Down(MouseButton::Left)
                     && body.contains(Position::new(mouse.column, mouse.row))
                     && let Some(&command) = self
                         .commands
@@ -289,7 +309,7 @@ impl Menu {
 
         for row in visible.clone() {
             let command = self.commands[row];
-            let selected = row == self.selected;
+            let selected = row == self.selected && command.enabled();
             let style = if command.enabled() {
                 theme::title(false)
             } else {
@@ -340,7 +360,7 @@ impl Workspace {
         if let Some(reader) = &self.reader {
             reader.document()?;
             if focus == Focus::Assistant && self.showing_citations() {
-                let paper = self.citations.selected()?;
+                let paper = self.citations.visible_paper()?;
                 let readable = self.citations.can_read();
                 return Some((paper, Source::ReaderCitation { readable }));
             }
