@@ -3145,6 +3145,96 @@ fn all_notes_edits_unbookmarked_writing_without_a_pdf_or_new_membership() {
 }
 
 #[test]
+fn all_notes_sorts_by_creation_and_keeps_selection_when_dates_are_missing() {
+    let profile = Profile::new();
+    for version in 1..=3 {
+        let note = profile.notes_path(version);
+        fs::write(&note, format!("Observation {version}")).unwrap();
+        let file = fs::File::options().write(true).open(note).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(version.into()))
+            .unwrap();
+    }
+
+    let event = |version, action, minute| {
+        serde_json::json!({
+            "id": uuid::Uuid::new_v4(),
+            "target": {"Note": profile.paper(version).id},
+            "action": action,
+            "at": OffsetDateTime::UNIX_EPOCH + time::Duration::minutes(minute),
+            "label": "Observation",
+        })
+    };
+    let events = [
+        event(3, "ClearedNote", 5),
+        event(2, "EditedNote", 4),
+        event(1, "CreatedNote", 3),
+        event(2, "CreatedNote", 2),
+        event(3, "CreatedNote", 1),
+    ];
+    let history = profile.library_dir().join("activity");
+    fs::create_dir_all(&history).unwrap();
+    fs::write(
+        history.join("events.json"),
+        serde_json::to_vec(&events).unwrap(),
+    )
+    .unwrap();
+
+    let mut workspace = profile.workspace();
+    open_all_notes(&mut workspace);
+    let area = Rect::new(0, 0, 144, 28);
+    let render = |app: &Workspace| screen_at(app, area.width, area.height);
+    let edited = render(&workspace);
+    assert!(edited.contains("3 notes  6 words"), "{edited}");
+    assert!(edited.contains("Recently edited ↓"), "{edited}");
+
+    press(&mut workspace, KeyCode::Char('r'));
+    let added = render(&workspace);
+    assert!(added.contains("Recently added ↓"), "{added}");
+    let position = |text| added.find(text).unwrap();
+    assert!(position("0601001v1") < position("0601001v2"));
+    assert!(position("0601001v2") < position("DATE UNKNOWN"));
+    assert!(
+        added
+            .lines()
+            .any(|line| line.contains('▌') && line.contains("0601001v3"))
+    );
+
+    click_label_at(&mut workspace, "Recently added", area);
+    assert_eq!(render(&workspace), edited);
+}
+
+#[test]
+fn all_notes_compact_search_preserves_stats_and_preview_focus_when_sorting() {
+    let profile = Profile::new();
+    let project = profile.create_notebook_project();
+    let path = profile.notebook_path(project);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let text = format!(
+        "Measure radial velocity shifts [here](didakt://arxiv/2610.90001/v1?p=7) {}",
+        "sample ".repeat(1200)
+    );
+    fs::write(path, text).unwrap();
+
+    let mut workspace = profile.workspace();
+    open_all_notes(&mut workspace);
+    type_text(&mut workspace, "/radial velocity shifts");
+    press(&mut workspace, KeyCode::Enter);
+    press(&mut workspace, KeyCode::Right);
+
+    let compact = Rect::new(0, 0, 58, 18);
+    for sort in ["Edited", "Added"] {
+        let view = screen_at(&workspace, compact.width, compact.height);
+        assert!(view.contains("1 note  1205w"), "{view}");
+        assert!(view.contains("Notebook 1205w  "), "{view}");
+        assert!(view.contains(sort), "{view}");
+        click_label_at(&mut workspace, sort, compact);
+
+        let wide = screen_at(&workspace, 144, 30);
+        assert!(wide.contains("Back"), "{wide}");
+    }
+}
+
+#[test]
 fn all_notes_shows_paper_label_and_date_without_an_edition() {
     use didakt::theme;
 
@@ -3180,19 +3270,25 @@ fn all_notes_shows_paper_label_and_date_without_an_edition() {
         };
 
         let (x, title_y) = locate("astro-ph/0601001v1");
-        let y = title_y + 1;
-        let (date_x, date_y) = locate("1970-01-01");
-        assert_eq!(date_y, y);
-
-        let label = (x..date_x)
-            .map(|column| buffer[(column, y)].symbol())
+        let offset = time::UtcOffset::local_offset_at(OffsetDateTime::UNIX_EPOCH)
+            .unwrap_or(time::UtcOffset::UTC);
+        let date = if offset.is_negative() {
+            "Dec 31, 1969"
+        } else {
+            "Jan 1, 1970"
+        };
+        let (date_x, date_y) = locate(date);
+        assert_eq!(date_y, title_y);
+        assert_eq!(locate("Paper  2 words"), (x, title_y + 2));
+        assert!(!screen_at(&workspace, 144, 28).contains("linked paper"));
+        let excerpt = (x..x + 17)
+            .map(|column| buffer[(column, title_y + 1)].symbol())
             .collect::<String>();
-        assert_eq!(label.trim_end(), "Paper");
-
-        assert_eq!(buffer[(x, y - 1)].fg, theme::TEXT);
-        assert_eq!(buffer[(x, y)].fg, theme::LAVENDER);
-        assert_eq!(buffer[(date_x, y)].fg, theme::METADATA);
-        assert_eq!(buffer[(x, y + 1)].fg, theme::MUTED);
+        assert_eq!(excerpt, "Compare estimates");
+        assert_eq!(buffer[(x, title_y)].fg, theme::TEXT);
+        assert_eq!(buffer[(x, title_y + 2)].fg, theme::LAVENDER);
+        assert_eq!(buffer[(date_x, date_y)].fg, theme::METADATA);
+        assert_eq!(buffer[(x, title_y + 1)].fg, theme::MUTED);
         assert_eq!(buffer[locate("Project notebook")].fg, theme::TEAL);
     }
 }
@@ -3233,7 +3329,7 @@ fn all_notes_shows_matching_passages_in_the_existing_excerpt_row() {
             .unwrap();
         let (x, y) = buffer.pos_of(start);
         (x..width)
-            .map(|column| &buffer[(column, y + 2)])
+            .map(|column| &buffer[(column, y + 1)])
             .take_while(|cell| cell.bg == theme::SELECTION)
             .filter(|cell| cell.fg == theme::ATTENTION)
             .filter(|cell| cell.modifier.contains(Modifier::BOLD))
@@ -3277,7 +3373,7 @@ fn all_notes_keeps_default_excerpts_and_shortens_links_before_showing_hits() {
         let mut rows = screen
             .lines()
             .skip_while(|line| !line.contains(NOTEBOOK_PROJECT));
-        rows.nth(2).unwrap().split('│').nth(1).unwrap().to_owned()
+        rows.nth(1).unwrap().split('│').nth(1).unwrap().to_owned()
     };
     assert!(excerpt(&workspace).contains("Survey plan"));
 
@@ -3385,7 +3481,7 @@ fn all_notes_matches_the_footer_rule_below_the_filters() {
 fn all_notes_selection_and_mouse_targets_start_at_the_filter_rule() {
     use didakt::theme;
 
-    const TEXT_OFFSET: u16 = 2;
+    const TEXT_OFFSET: u16 = 4;
 
     let profile = Profile::new();
     fs::write(profile.notes_path(1), "Survey one").unwrap();
@@ -3406,7 +3502,8 @@ fn all_notes_selection_and_mouse_targets_start_at_the_filter_rule() {
             .find(|&p| buffer[p].symbol() == "▌")
             .unwrap();
         let left = marker.x;
-        let rule = marker.y - 1;
+        assert_eq!(buffer[(left, marker.y - 1)].symbol(), "T");
+        let rule = marker.y - 2;
         assert_eq!(buffer[(left, rule)].symbol(), "─");
         assert_eq!(buffer[(left - 1, rule)].symbol(), " ");
         assert_eq!(buffer[(left - 1, marker.y)].bg, theme::CANVAS);
@@ -3478,14 +3575,14 @@ fn all_notes_keeps_filters_and_scroll_targets_aligned_below_the_heading() {
 
     let mut wheel = MouseEvent {
         kind: MouseEventKind::ScrollDown,
-        row: first_row as u16 - 1,
+        row: first_row as u16 - 2,
         column: 2,
         modifiers: KeyModifiers::NONE,
     };
     workspace.handle_mouse(wheel, compact);
     assert_eq!(render(&workspace), filtered);
 
-    wheel.row += 1;
+    wheel.row += 2;
     for _ in 0..10 {
         workspace.handle_mouse(wheel, compact);
         render(&workspace);
@@ -3542,8 +3639,8 @@ fn all_notes_keeps_the_paper_title_only_when_the_list_is_hidden() {
     let check_split = |workspace: &Workspace, heading: &str, body: &str| {
         for width in [138, 67] {
             let split = screen_at(workspace, width, 18);
-            let row = split.lines().find(|line| line.contains(title)).unwrap();
-            assert!(row.contains(heading), "{split}");
+            assert!(split.contains(title), "{split}");
+            assert!(split.contains(heading), "{split}");
             assert!(split.contains(body), "{split}");
         }
     };

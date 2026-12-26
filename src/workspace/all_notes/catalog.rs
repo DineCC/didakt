@@ -1,11 +1,12 @@
 use std::{
-    cmp::Reverse,
     collections::{BTreeSet, HashMap},
     fs, io,
     path::Path,
 };
 
-use time::OffsetDateTime;
+use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
+use time::{OffsetDateTime, UtcOffset};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     discovery::Provider,
@@ -13,7 +14,7 @@ use crate::{
     paper_notes::PaperNotes,
     projects::{Project, ProjectId, Projects},
     taxonomy::BrowseTree,
-    workspace::{notebook_store, research::ResearchStore},
+    workspace::{activity, notebook_store, research::ResearchStore},
 };
 
 #[derive(Default)]
@@ -26,6 +27,8 @@ pub(in crate::workspace) struct Catalog {
 pub(super) struct Entry {
     pub title: String,
     pub source: Source,
+    pub words: usize,
+    pub added: Option<OffsetDateTime>,
     pub modified: OffsetDateTime,
     pub text: String,
     pub(super) references: Option<super::excerpt::ReferenceExcerpt>,
@@ -65,6 +68,106 @@ impl Kind {
     }
 }
 
+pub(super) fn local(at: OffsetDateTime) -> OffsetDateTime {
+    let offset = UtcOffset::local_offset_at(at).unwrap_or(UtcOffset::UTC);
+    at.checked_to_offset(offset).unwrap_or(at)
+}
+
+fn before_url(token: &str) -> &str {
+    // Bare URLs can share a whitespace-delimited token with prose, as in See(https://…).
+    let prefix = match token.split_once("://") {
+        Some((scheme, _)) => scheme
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')),
+        None => token,
+    };
+
+    if let Some((before, _)) = prefix.split_once("www.")
+        && !before.ends_with(char::is_alphanumeric)
+    {
+        return before;
+    }
+
+    prefix
+}
+
+fn token_words(mut token: &str) -> usize {
+    let mut count = 0;
+    while !token.is_empty() {
+        let prose = before_url(token);
+        count += prose.unicode_words().count();
+        if prose.len() == token.len() {
+            break;
+        }
+
+        // Resume after an enclosing delimiter, ignoring balanced pairs in the URL itself.
+        let (open, close) = match prose.chars().next_back() {
+            Some('(') => ('(', ')'),
+            Some('[') => ('[', ']'),
+            Some('{') => ('{', '}'),
+            Some('‘') => ('‘', '’'),
+            Some('“') => ('“', '”'),
+            Some('"') => ('"', '"'),
+            _ => break,
+        };
+        let url = &token[prose.len()..];
+        let mut depth = 1;
+        let end = url.find(|c| {
+            if c == close {
+                depth -= 1;
+            } else if c == open {
+                depth += 1;
+            }
+            depth == 0
+        });
+        let Some(end) = end else {
+            break;
+        };
+        token = &url[end + close.len_utf8()..];
+    }
+
+    count
+}
+
+fn word_count(markdown: &str) -> usize {
+    // Join inline formatting fragments before splitting words (e.g. astro**physics**).
+    let mut visible = String::new();
+    let mut autolink = false;
+    for event in Parser::new_ext(markdown, crate::markdown::parser_options()) {
+        match event {
+            Event::Start(Tag::Link {
+                link_type: LinkType::Autolink,
+                ..
+            }) => {
+                autolink = true;
+                visible.push(' ');
+            }
+            Event::End(TagEnd::Link) => autolink = false,
+            Event::Text(_) if autolink => {}
+            Event::Text(text)
+            | Event::Code(text)
+            | Event::InlineMath(text)
+            | Event::DisplayMath(text) => {
+                visible.push_str(&text);
+            }
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::Rule
+            | Event::End(
+                TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::Item
+                | TagEnd::CodeBlock
+                | TagEnd::TableCell,
+            ) => {
+                visible.push(' ');
+            }
+            _ => {}
+        }
+    }
+
+    visible.split_whitespace().map(token_words).sum()
+}
+
 impl Entry {
     fn new(title: String, source: Source, modified: OffsetDateTime, text: String) -> Self {
         let searchable = format!("{title}\n{text}").to_lowercase();
@@ -72,7 +175,9 @@ impl Entry {
         Self {
             title,
             source,
-            modified,
+            words: word_count(&text),
+            added: None,
+            modified: local(modified),
             references: super::excerpt::ReferenceExcerpt::parse(&text),
             text,
             searchable,
@@ -253,6 +358,15 @@ impl Catalog {
             }
         }
 
+        let additions = activity::document_additions(library);
+        for entry in &mut catalog.notes {
+            let target = match &entry.source {
+                Source::Paper(paper) => activity::Target::Note(paper.id.clone()),
+                Source::Notebook(id) => activity::Target::Notebook(*id),
+            };
+            entry.added = additions.get(&target).copied().map(local);
+        }
+
         catalog.warning = warnings.first().map(|first| {
             if warnings.len() > 1 {
                 format!("{} warnings. {first}", warnings.len())
@@ -260,7 +374,6 @@ impl Catalog {
                 first.clone()
             }
         });
-        catalog.notes.sort_by_key(|entry| Reverse(entry.modified));
         catalog
     }
 }
@@ -285,6 +398,47 @@ mod tests {
             OffsetDateTime::UNIX_EPOCH,
             text,
         )
+    }
+
+    #[test]
+    fn all_notes_preserves_prose_around_enclosed_urls() {
+        assert_eq!(word_count("See(https://example.org)today"), 2);
+        assert_eq!(word_count("See(www.example.org)today"), 2);
+        assert_eq!(word_count("See(https://example.org/a_(b)/c)today"), 2);
+        assert_eq!(word_count("See“https://example.org”today"), 2);
+        assert_eq!(word_count("(www.a.org)and(https://b.org)then"), 2);
+        assert_eq!(word_count("(https://a.org)and(https://b.org)then"), 2);
+    }
+
+    #[test]
+    fn all_notes_excludes_urls_beside_punctuation_without_losing_prose() {
+        let linked = "[Kepler](didakt://arxiv/2501.01234/v1)’s orbit";
+        assert_eq!(word_count(linked), 2);
+        assert_eq!(word_count("Kepler’s orbit"), 2);
+
+        assert_eq!(word_count("See(https://example.org) today"), 2);
+        assert_eq!(word_count("See(www.example.org) today"), 2);
+        assert_eq!(word_count("Read (www.example.com) now"), 2);
+        assert_eq!(word_count("See:<https://example.org> today"), 2);
+        assert_eq!(word_count("Review [this](https://example.org) now"), 3);
+    }
+
+    #[test]
+    fn all_notes_counts_visible_words_in_formatted_notes() {
+        let entry = notebook(
+            concat!(
+                "# **Survey**\n\n",
+                "- [x] [One](didakt://arxiv/2610.90001/v1?p=7) ",
+                "[Two](didakt://arxiv/2610.90001/v1?p=8) ",
+                "[Three](didakt://arxiv/2610.90001/v2) ",
+                "[Four](didakt://arxiv/2610.90002/v1)\n\n",
+                "astro**physics** [source](https://example.com) <https://example.org>\n\n",
+                "<!-- didakt-transfer:00000000-0000-0000-0000-000000000000 -->",
+            )
+            .into(),
+        );
+
+        assert_eq!(entry.words, 7);
     }
 
     #[test]
