@@ -23,6 +23,7 @@ use super::{
         SETTINGS_KEY,
     },
     paper_side,
+    queue::FilterControl,
     reader::ToolbarInput,
     research::SavedMemberships,
     settings::SettingsDialog,
@@ -180,6 +181,13 @@ impl Workspace {
             return true;
         }
 
+        if self.queue_search_focused() {
+            self.prefix.cancel();
+            self.dashboard.queue.paste_search(&text);
+            self.dashboard.reconcile_queue();
+            return true;
+        }
+
         if self.library_field_has_focus() && self.dashboard.paste(&text) {
             return true;
         }
@@ -204,6 +212,10 @@ impl Workspace {
 
     fn compact_tree_visible(&self, screen: Rect) -> bool {
         self.focus.get() == Focus::Navigation && !view::fits_wide_panes(screen)
+    }
+
+    fn queue_search_focused(&self) -> bool {
+        self.queue_has_focus() && self.dashboard.queue.searching() && !self.overlay_open()
     }
 
     fn library_field_has_focus(&self) -> bool {
@@ -280,6 +292,15 @@ impl Workspace {
         if self.handle_selection_shortcut(key) {
             return ControlFlow::Continue(());
         }
+        if (key.code, key.modifiers) == (KeyCode::Char('c'), KeyModifiers::CONTROL)
+            && self.queue_has_focus()
+            && self.dashboard.queue.has_search()
+            && !self.overlay_open()
+            && !self.prefix.armed
+        {
+            self.clear_queue_search();
+            return ControlFlow::Continue(());
+        }
         if self.is_quit_shortcut(key) {
             return self.request_quit();
         }
@@ -320,6 +341,13 @@ impl Workspace {
 
         // Escape belongs to the visible tree. A hidden Browse draft or reader must stay open.
         if key.code == KeyCode::Esc && self.compact_tree_visible(self.screen.get()) {
+            return ControlFlow::Continue(());
+        }
+
+        if self.queue_search_focused() {
+            if self.dashboard.queue.search_key(key) {
+                self.dashboard.reconcile_queue();
+            }
             return ControlFlow::Continue(());
         }
 
@@ -1692,8 +1720,7 @@ impl Workspace {
             }
             view::StatusCommand::Key(key) if self.on_reading_queue() => {
                 self.focus_pane(Focus::Content);
-                let action = self.dashboard.queue.key(key);
-                self.apply_queue_action(action);
+                let _ = self.handle_key(key.into());
             }
             view::StatusCommand::Key(key) if self.activity_screen() => {
                 self.focus_pane(Focus::Content);
@@ -1792,8 +1819,15 @@ impl Workspace {
             Focus::Content => {
                 let Some(reader) = &mut self.reader else {
                     if self.on_reading_queue() {
-                        if self.dashboard.queue.click(point) {
-                            self.open_selected_paper_notes();
+                        match self.dashboard.queue.filter_control(point) {
+                            Some(FilterControl::Search) => {
+                                self.handle_content_key(KeyCode::Char('/'))
+                            }
+                            Some(FilterControl::Clear) => self.clear_queue_search(),
+                            None if self.dashboard.queue.click(point) => {
+                                self.open_selected_paper_notes()
+                            }
+                            None => {}
                         }
                     } else {
                         let action = self.dashboard.click(point);
@@ -1902,6 +1936,7 @@ impl Workspace {
         if self.overlay_open()
             || self.browse.is_some()
             || self.library_field_has_focus()
+            || self.queue_search_focused()
             || self.focus.get() == Focus::Assistant
             || (self.notes_focused() && self.all_notes.typing())
             || (self.notebook_screen() && self.notebook.is_editing())
