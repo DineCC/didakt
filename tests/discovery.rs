@@ -3098,6 +3098,26 @@ fn subjects_background_fills_the_list_through_its_last_visible_row() {
 }
 
 #[test]
+fn filtered_subjects_rewrap_after_resize_and_query_changes() {
+    let mut workspace = Workspace::default();
+    open_shortcut(&mut workspace);
+    press(&mut workspace, KeyCode::Left);
+
+    for (width, query) in [(136, "a"), (64, "a"), (64, "bio"), (136, "bio")] {
+        draft_subject_filter(&mut workspace, query);
+        let first = render(&workspace, width, 24);
+        assert!(first.contains("Agriculture"), "{first}");
+        assert_eq!(render(&workspace, width, 24), first);
+
+        let mut fresh = Workspace::default();
+        open_shortcut(&mut fresh);
+        press(&mut fresh, KeyCode::Left);
+        draft_subject_filter(&mut fresh, query);
+        assert_eq!(first, render(&fresh, width, 24));
+    }
+}
+
+#[test]
 fn subject_labels_keep_their_wrap_when_the_scrollbar_appears() {
     for (width, height, label_edge) in [(132, 52, 49), (46, 45, 42)] {
         let mut workspace = Workspace::default();
@@ -3684,6 +3704,31 @@ fn compact_picker_selects_a_scrolled_paper_before_enter_opens_it() {
     press(&mut workspace, KeyCode::Esc);
     let picker = render(&workspace, 55, 15);
     assert!(picker.contains("(18/18)"), "{picker}");
+}
+
+#[test]
+fn replacing_a_long_list_at_the_same_size_rewraps_rows_and_updates_clicks() {
+    let mut workspace = Workspace::default();
+    let request = browse_galaxies(&mut workspace);
+    complete_numbered_results(&mut workspace, request, 50, 50);
+
+    render(&workspace, 136, 30);
+    press(&mut workspace, KeyCode::End);
+    assert!(render(&workspace, 64, 30).contains("Author 50"));
+    press(&mut workspace, KeyCode::Home);
+    render(&workspace, 64, 30);
+
+    type_text(&mut workspace, "/short");
+    press(&mut workspace, KeyCode::Enter);
+    let request = workspace.take_discovery_update().unwrap();
+    complete_numbered_results(&mut workspace, request, 50, 0);
+
+    let mut terminal = Terminal::new(TestBackend::new(64, 30)).unwrap();
+    mouse_at(&mut workspace, &mut terminal, "Author 3", LEFT_CLICK);
+    assert_eq!(
+        workspace.selected_paper().unwrap().title,
+        "Paper 3 is short"
+    );
 }
 
 fn complete_numbered_results(
