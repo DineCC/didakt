@@ -1593,6 +1593,9 @@ impl Fixture {
     }
 
     fn press(&mut self, code: KeyCode) {
+        if code == KeyCode::Enter {
+            self.render();
+        }
         let _ = self.workspace.handle_key(KeyEvent::from(code));
     }
 
