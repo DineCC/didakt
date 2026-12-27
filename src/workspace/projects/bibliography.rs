@@ -25,7 +25,12 @@ use crate::{
     paper::Paper,
     projects::ProjectId,
     theme,
-    workspace::{Workspace, notes::NoteExport, view},
+    workspace::{
+        Workspace,
+        activity::{Action, Event, Recorder, Target},
+        notes::NoteExport,
+        view,
+    },
 };
 
 use super::{
@@ -65,6 +70,7 @@ pub(in crate::workspace) struct ExportDialog {
     step: Step,
     selection: Option<Selection>,
     formats: Cursor<ExportFormat>,
+    recorder: Recorder,
     storage: destination::Storage,
     form: SaveAs,
     error: Option<String>,
@@ -134,6 +140,7 @@ impl Workspace {
     }
 
     fn open_export(&mut self, mut dialog: ExportDialog) {
+        dialog.recorder = self.activity.recorder.clone();
         dialog.storage.library = self.library_directory.clone();
         dialog.storage.pdf_cache = self
             .pdf_loads
@@ -211,6 +218,7 @@ impl ExportDialog {
             step: Step::Format,
             selection: None,
             formats: Cursor::default(),
+            recorder: Recorder::default(),
             storage: destination::Storage::default(),
             form: SaveAs::new(""),
             error: None,
@@ -312,8 +320,15 @@ impl ExportDialog {
 
         self.error = None;
         self.step = match result {
-            Ok(Some(existing)) => Step::Replace(existing),
-            Ok(None) => Step::Saved,
+            Ok(file::SaveOutcome::Replace(existing)) => Step::Replace(existing),
+            Ok(file::SaveOutcome::Saved(destination)) => {
+                self.recorder.record(Event::new(
+                    Action::Exported,
+                    Target::ExportFile,
+                    &destination.to_string_lossy(),
+                ));
+                Step::Saved
+            }
             Err(error) => {
                 self.error = Some(format!("Could not save: {error}"));
                 Step::Path
