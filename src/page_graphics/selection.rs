@@ -115,6 +115,7 @@ pub(super) struct Selection {
     job: Option<Extraction>,
     request: Option<Request>,
     range: Option<(Cursor, Cursor)>,
+    pub(super) word_selected: bool,
     message: Option<&'static str>,
     copied_until: Option<Instant>,
     chat_copied_until: Option<Instant>,
@@ -284,6 +285,7 @@ impl Selection {
         }
 
         self.range = range;
+        self.word_selected = matches!(request, Request::Word(_)) && range.is_some();
         if self.range.is_none() {
             self.fail("No selectable text");
         }
@@ -417,7 +419,7 @@ impl Selection {
         if let (Some(text), Some(path)) = (result.ok().and_then(|mut pages| pages.pop()), path) {
             self.pages.insert(page, text);
             self.resolve(path);
-        } else {
+        } else if self.request.is_some() {
             self.fail("PDF text failed");
         }
         true
@@ -567,12 +569,18 @@ impl PageGraphics {
             return false;
         };
 
-        // A previous raster can still be visible while the new one is being painted.
+        // Immediately after release the drag rows may still be covering the
+        // base page. Only accept the range actually drawn at this position.
         let target = Point::from(hit);
+        let mut painted = hit.key;
+        if let Some(page) = self.drag_pages.get(&hit.key) {
+            painted.selection = page.painted_span;
+        }
+
         let selected = selection.has_selected_text()
-            && hit.key.selection == selection.span(target.page)
+            && painted.selection == selection.span(target.page)
             && selection
-                .highlights(hit.key)
+                .highlights(painted)
                 .iter()
                 .any(|line| line.intersects(target.cell));
         let saved = hit.key.annotations == self.annotations.revision(target.page)
@@ -736,8 +744,9 @@ impl PageGraphics {
         let now = Instant::now();
         let click = self.selection.next_click(start, now);
 
+        // A second or third press can arrive while the first is still reading glyphs.
+        let pending = self.selection.job.take_if(|job| job.pages[0] == start.page);
         let cached = self.selection.pages.remove(&start.page);
-        let pending = self.selection.job.take();
         self.clear_selection();
         if let Some(page) = cached {
             self.selection.pages.insert(start.page, page);
@@ -752,7 +761,6 @@ impl PageGraphics {
             document.and_then(|document| start.link(document))
         } else {
             if let Some(path) = &self.path {
-                // A third press can arrive before the word's extraction finishes.
                 self.selection.job = pending;
                 let request = if click == Click::Double {
                     Request::Word(start)
@@ -763,6 +771,16 @@ impl PageGraphics {
             }
             None
         };
+
+        // Start collecting glyphs during the press. A click alone has no
+        // selection request, so a failed speculative read stays silent.
+        if click == Click::Single
+            && link.is_none()
+            && !self.selection.pages.contains_key(&start.page)
+            && let Some(path) = &self.path
+        {
+            self.selection.job = selection::extract(path, start.page).ok();
+        }
 
         self.selection.drag = Some(Drag {
             link,
@@ -782,6 +800,10 @@ impl PageGraphics {
         let target = drag.link?;
         let hit = self.displayed.as_ref()?.hit(self.painted_area, point)?;
         (Point::from(hit) == drag.start).then_some(target)
+    }
+
+    pub(crate) fn dragging_text(&self) -> bool {
+        self.selection.drag.as_ref().is_some_and(|drag| drag.moved)
     }
 
     pub(crate) fn end_drag(&mut self) {
@@ -1184,6 +1206,7 @@ impl Selection {
         };
 
         self.last_click = None;
+        self.word_selected = false;
 
         let Some((anchor, head)) = self.range else {
             // A page turn can precede its first painted frame. Follow the keyboard destination.
