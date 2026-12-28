@@ -24,6 +24,7 @@ mod paper_side;
 mod paper_tabs;
 mod pdf_loading;
 mod pdf_loads;
+mod pdf_viewer;
 mod projects;
 mod provider_picker;
 mod queue;
@@ -117,6 +118,7 @@ pub struct Workspace {
     terminal_focused: bool,
     page_visit: Option<reading_progress::PageVisit>,
     pdf_loads: Option<PdfLoads>,
+    graphics_warning_shown: Cell<bool>,
     pdf_loading: pdf_loading::PdfLoading,
     library_directory: Option<PathBuf>,
     graphics: RefCell<PageGraphics>,
@@ -181,6 +183,7 @@ impl Default for Workspace {
             terminal_focused: true,
             page_visit: None,
             pdf_loads: None,
+            graphics_warning_shown: Cell::default(),
             pdf_loading: pdf_loading::PdfLoading::default(),
             library_directory: None,
             graphics: RefCell::default(),
@@ -557,6 +560,10 @@ impl Workspace {
     /// Apply completed background work and report whether the terminal needs to redraw.
     pub fn poll(&mut self) -> bool {
         let now = Instant::now();
+        let viewer_changed = self
+            .reader
+            .as_mut()
+            .is_some_and(|reader| reader.viewer.poll(now));
         self.poll_reading_progress(now);
 
         let import_changed = self.poll_zotero();
@@ -648,6 +655,7 @@ impl Workspace {
             || sections_changed
             || index_changed
             || search_changed
+            || viewer_changed
             || reader_changed
             || selection_moved
             || graphics_changed

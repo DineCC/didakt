@@ -148,7 +148,7 @@ impl PageGraphics {
     ) -> Rect {
         // A native bitmap cannot inherit Terminal's default foreground and background.
         let native = self.theme != theme::ThemeName::Terminal
-            && !matches!(self.backend, GraphicsBackend::Halfblocks(_));
+            && !matches!(self.backend, GraphicsBackend::Halfblocks { .. });
         let bounds = action_picker::position(area, anchor, label, native);
         if !native || bounds.is_empty() || bounds.height != action_picker::image_height(label) {
             return bounds;
