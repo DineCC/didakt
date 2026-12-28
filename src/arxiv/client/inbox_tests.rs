@@ -51,7 +51,7 @@ fn inbox_pages_through_ties_while_discover_can_supersede_and_run_first() {
     let params: std::collections::HashMap<_, _> = first.query_pairs().collect();
     assert_eq!(
         params["search_query"],
-        "cat:cs.AI AND submittedDate:[202609281200 TO 202610021800]"
+        "cat:cs.AI AND submittedDate:[202609251800 TO 202610021800]"
     );
     assert_eq!(params["start"], "0");
     assert_eq!(params["max_results"], "25");
@@ -69,6 +69,15 @@ fn inbox_pages_through_ties_while_discover_can_supersede_and_run_first() {
         .unwrap();
     submit(&client, 3, Some("cs.LG"), "interactive");
     release.send(()).unwrap();
+
+    let progress = client
+        .coverage_completions
+        .recv_timeout(FIXTURE_TIMEOUT)
+        .unwrap();
+    assert!(matches!(progress.result, CoverageResult::Progress(_)));
+    assert_eq!(inbox.apply(progress, through), RefreshStatus::InProgress);
+    assert_eq!(inbox.events().len(), 25);
+    assert_eq!(inbox.checkpoint("cs.AI"), None);
 
     let (interactive, interactive_start) = requests.recv_timeout(FIXTURE_TIMEOUT).unwrap();
     assert!(interactive.contains("cat%3Acs.LG"), "{interactive}");
@@ -166,6 +175,194 @@ fn a_catch_up_uses_bounded_windows_with_a_shared_minute_and_retains_exact_check_
         search_expression(&next_job.url(&endpoint)),
         "cat:cs.AI AND submittedDate:[202610051230 TO 202610081330]"
     );
+}
+
+#[test]
+fn a_quiet_weekend_samples_one_older_page_without_new_arrivals_or_repeat_requests() {
+    let endpoint = Url::parse("http://fixture.test/api/query").unwrap();
+    let at = timestamp("2026-12-28T12:00:30Z");
+    let empty = || parse_search_page(&inbox_page(0, 0, 0..0)).unwrap();
+
+    for existing in [false, true] {
+        let mut inbox = InboxState::default();
+        let followed = if existing {
+            at - time::Duration::days(5)
+        } else {
+            at
+        };
+        inbox.follow("cs.AI", followed);
+
+        if existing {
+            // A previous version checked the short window and found nothing.
+            let mut stored = serde_json::to_value(&inbox).unwrap();
+            stored["follows"]["cs.AI"]["checkpoint"] = serde_json::to_value(at).unwrap();
+            inbox = serde_json::from_value(stored).unwrap();
+        }
+
+        let through = at + time::Duration::HOUR;
+        let request = inbox.refresh_request("cs.AI", through).unwrap();
+        let mut job = CoverageJob::new(request);
+        assert_eq!(
+            search_expression(&job.url(&endpoint)),
+            "cat:cs.AI AND submittedDate:[202612211300 TO 202612281300]"
+        );
+
+        let older = inbox_page(0, 80, 100..125).replace("2026-10-01", "2026-12-24");
+        let page = parse_search_page(&older).unwrap();
+        let result = job.accept_page(page).expect("one page is enough");
+        let completion = CoverageCompletion {
+            request: job.request,
+            result,
+        };
+        assert_eq!(inbox.apply(completion, through), RefreshStatus::Complete);
+
+        let inbox: InboxState =
+            serde_json::from_slice(&serde_json::to_vec(&inbox).unwrap()).unwrap();
+        assert_eq!(inbox.checkpoint("cs.AI"), Some(through));
+        assert_eq!(inbox.events().len(), 25);
+        assert!(inbox.events().values().all(|event| event.is_read()));
+
+        let request = inbox
+            .refresh_request("cs.AI", through + time::Duration::HOUR)
+            .unwrap();
+        let mut next = CoverageJob::new(request);
+        assert!(matches!(
+            next.accept_page(empty()),
+            Some(CoverageResult::Complete(_))
+        ));
+    }
+}
+
+#[test]
+fn hidden_metadata_does_not_block_readable_history_or_lose_late_arrivals() {
+    let now = timestamp("2026-12-28T12:00:30Z");
+    let metadata = inbox_page(0, 1, 100..101)
+        .replace("2026-10-01", "2026-12-27")
+        .replace("application/pdf", "text/html");
+    let older = inbox_page(0, 1, 101..102).replace("2026-10-01", "2026-12-24");
+
+    let mut inbox = InboxState::default();
+    inbox.follow("cs.AI", now);
+    let mut request = inbox.refresh_request("cs.AI", now).unwrap();
+    request.include_without_pdf = true;
+    let mut all = CoverageJob::new(request);
+    let result = all
+        .accept_page(parse_search_page(&metadata).unwrap())
+        .unwrap();
+    assert!(matches!(result, CoverageResult::Complete(_)));
+    let completion = CoverageCompletion {
+        request: all.request,
+        result,
+    };
+    assert_eq!(inbox.apply(completion, now), RefreshStatus::Complete);
+
+    let through = now + time::Duration::HOUR;
+    let mut pdfs = CoverageJob::new(inbox.refresh_request("cs.AI", through).unwrap());
+    let late = metadata.replace("00100", "00102");
+    let mut mixed = parse_search_page(&late).unwrap();
+    mixed
+        .papers
+        .extend(parse_search_page(&older).unwrap().papers);
+    mixed.total = mixed.papers.len();
+    let result = pdfs.accept_page(mixed).unwrap();
+    let completion = CoverageCompletion {
+        request: pdfs.request,
+        result,
+    };
+    assert_eq!(inbox.apply(completion, through), RefreshStatus::Complete);
+    assert_eq!(inbox.events().len(), 3);
+    assert!(inbox.events()["2610.00101"].is_read());
+    assert!(!inbox.events()["2610.00102"].is_read());
+    assert!(!inbox.events()["2610.00102"].paper.id.has_pdf());
+}
+
+#[test]
+fn a_mixed_page_cannot_hide_the_first_readable_older_paper() {
+    let at = timestamp("2026-12-28T12:00:30Z");
+    let mut inbox = InboxState::default();
+    inbox.follow("cs.AI", at);
+    let mut job = CoverageJob::new(inbox.refresh_request("cs.AI", at).unwrap());
+    let hidden = inbox_page(0, 26, 100..125)
+        .replace("2026-10-01", "2026-12-27")
+        .replace("application/pdf", "text/html");
+    let mut page = parse_search_page(&hidden).unwrap();
+    page.papers.last_mut().unwrap().published_at = Some(at - time::Duration::days(4));
+    assert!(job.accept_page(page).is_none());
+    assert!(job.first_results().is_none());
+
+    let older = inbox_page(0, 2, 124..126).replace("2026-10-01", "2026-12-24");
+    let result = job.accept_page(parse_search_page(&older).unwrap()).unwrap();
+    let CoverageResult::WithHistory { covered, history } = result else {
+        panic!("expected a bounded history sample");
+    };
+    assert_eq!(covered.len(), 24);
+    assert_eq!(history.len(), 2);
+    assert!(history[1].id.has_pdf());
+}
+
+#[test]
+fn the_first_week_stops_at_the_recent_boundary_and_rejects_interleaved_dates() {
+    let at = timestamp("2026-12-28T12:00:30Z");
+    let mut inbox = InboxState::default();
+    inbox.follow("cs.AI", at);
+    let request = inbox.refresh_request("cs.AI", at).unwrap();
+    let xml = inbox_page(0, 400, 100..125).replace("2026-10-01", "2026-12-27");
+    let mut page = parse_search_page(&xml).unwrap();
+    for paper in &mut page.papers[1..] {
+        paper.published_at = Some(at - time::Duration::days(4));
+    }
+    let mut job = CoverageJob::new(request.clone());
+    let Some(CoverageResult::Complete(papers)) = job.accept_page(page) else {
+        panic!("no need to page through older history");
+    };
+    assert_eq!(papers.len(), 1);
+
+    let mut job = CoverageJob::new(request);
+    let mut invalid = parse_search_page(&xml).unwrap();
+    invalid.papers[1].published_at = Some(at - time::Duration::days(4));
+    assert!(matches!(
+        job.accept_page(invalid),
+        Some(CoverageResult::Limited { .. })
+    ));
+}
+
+#[test]
+fn a_failed_history_page_keeps_the_checkpoint_and_can_be_retried() {
+    let mut inbox = InboxState::default();
+    let at = timestamp("2026-12-28T12:00:30Z");
+    inbox.follow("cs.AI", at);
+
+    let mut job = CoverageJob::new(inbox.refresh_request("cs.AI", at).unwrap());
+    let empty = || parse_search_page(&inbox_page(0, 0, 0..0)).unwrap();
+
+    let wrong_day = parse_search_page(&inbox_page(0, 1, 1..2)).unwrap();
+    let result = job.accept_page(wrong_day).unwrap();
+    let completion = CoverageCompletion {
+        request: job.request,
+        result,
+    };
+    assert!(matches!(
+        inbox.apply(completion, at),
+        RefreshStatus::Limited(_)
+    ));
+    assert_eq!(inbox.checkpoint("cs.AI"), None);
+
+    let mut retry = CoverageJob::new(inbox.refresh_request("cs.AI", at).unwrap());
+    let result = retry.accept_page(empty()).unwrap();
+    let completion = CoverageCompletion {
+        request: retry.request,
+        result,
+    };
+    assert_eq!(inbox.apply(completion, at), RefreshStatus::Complete);
+
+    let request = inbox
+        .refresh_request("cs.AI", at + time::Duration::HOUR)
+        .unwrap();
+    let mut next = CoverageJob::new(request);
+    assert!(matches!(
+        next.accept_page(empty()),
+        Some(CoverageResult::Complete(_))
+    ));
 }
 
 #[test]
@@ -394,6 +591,10 @@ fn open_inbox_for_check(workspace: &mut Workspace) -> CoverageRequest {
         assert!(workspace.handle_key(key).is_continue());
     }
 
+    wait_for_request(workspace)
+}
+
+fn wait_for_request(workspace: &mut Workspace) -> CoverageRequest {
     let start = Instant::now();
     loop {
         workspace.poll();
@@ -416,6 +617,79 @@ fn wait_for_announcement(workspace: &mut Workspace, status: &str) -> String {
             return screen;
         }
         assert!(start.elapsed() < FIXTURE_TIMEOUT, "{screen}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_failed_first_page_save_releases_the_queued_check_before_retry() {
+    use super::super::{Work, WorkQueue};
+
+    let profile = tempfile::tempdir().unwrap();
+    let library = profile.path().join("library");
+    fs::create_dir_all(library.join("workspace")).unwrap();
+    fs::write(
+        library.join("workspace/discover-favorites.json"),
+        r#"["cs.AI"]"#,
+    )
+    .unwrap();
+    let mut workspace =
+        Workspace::with_profile(library.clone(), profile.path().join("pdf")).unwrap();
+    let request = open_inbox_for_check(&mut workspace);
+    let (_, incoming) = mpsc::channel();
+    let mut queue = WorkQueue::new(incoming);
+    queue.push(Work::Coverage(request.clone()));
+
+    // Leave page two pending while the first write encounters a busy profile.
+    let job = queue.coverage.front_mut().unwrap();
+    let mut page = parse_search_page(&inbox_page(0, 31, 100..125)).unwrap();
+    for paper in &mut page.papers {
+        paper.published_at = Some(request.through - time::Duration::HOUR);
+    }
+    assert!(job.accept_page(page).is_none());
+    let result = job.first_results().unwrap();
+    let lock = fs::File::options()
+        .write(true)
+        .open(library.join("workspace/inbox.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    assert!(workspace.finish_inbox_coverage(CoverageCompletion { request, result }));
+
+    let start = Instant::now();
+    let canceled = loop {
+        workspace.poll();
+        if let Some(cancel) = workspace.take_inbox_cancellation() {
+            break cancel;
+        }
+        assert!(
+            start.elapsed() < FIXTURE_TIMEOUT,
+            "pending pages were not canceled"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    lock.unlock().unwrap();
+
+    assert!(
+        workspace
+            .handle_key(KeyEvent::from(KeyCode::Char('r')))
+            .is_continue()
+    );
+    let retry = wait_for_request(&mut workspace);
+    queue.push(Work::CancelCoverage(canceled));
+    queue.push(Work::Coverage(retry.clone()));
+    let active = queue.coverage.pop_front().unwrap();
+    assert_eq!(active.request.check_id, retry.check_id);
+    assert!(queue.coverage.is_empty());
+
+    assert!(workspace.finish_inbox_coverage(CoverageCompletion {
+        request: active.request,
+        result: CoverageResult::Complete(Vec::new()),
+    }));
+    let store = InboxStore::new(&library);
+    let start = Instant::now();
+    while store.load().unwrap().checkpoint("cs.AI").is_none() {
+        workspace.poll();
+        assert!(start.elapsed() < FIXTURE_TIMEOUT);
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -452,12 +726,17 @@ fn unfollowing_during_a_held_page_skips_the_remaining_pages() {
     let (request, _) = requests.recv_timeout(FIXTURE_TIMEOUT).unwrap();
     assert!(request.contains("cat%3Acs.CL"), "{request}");
     release.send(()).unwrap();
+
     let completion = client
         .coverage_completions
         .recv_timeout(FIXTURE_TIMEOUT)
         .unwrap();
     assert_eq!(completion.request.subject(), "cs.CL");
-    assert!(matches!(completion.result, CoverageResult::Complete(papers) if papers.is_empty()));
+    let CoverageResult::WithHistory { covered, history } = completion.result else {
+        panic!("the remaining subject should finish its history check");
+    };
+    assert!(covered.is_empty());
+    assert!(history.is_empty());
 }
 
 #[test]

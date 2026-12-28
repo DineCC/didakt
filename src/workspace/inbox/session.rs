@@ -320,7 +320,10 @@ impl Inbox {
 
         if matches!(
             completion.result,
-            CoverageResult::Complete(_) | CoverageResult::Announcements(_)
+            CoverageResult::Progress(_)
+                | CoverageResult::Complete(_)
+                | CoverageResult::WithHistory { .. }
+                | CoverageResult::Announcements(_)
         ) {
             let request = completion.request.clone();
             let observed_at = OffsetDateTime::now_utc();
@@ -343,7 +346,10 @@ impl Inbox {
                 CoverageResult::Offline(reason) => {
                     self.complete_request(&request, RefreshStatus::Offline(reason))
                 }
-                CoverageResult::Complete(_) | CoverageResult::Announcements(_) => {
+                CoverageResult::Progress(_)
+                | CoverageResult::Complete(_)
+                | CoverageResult::WithHistory { .. }
+                | CoverageResult::Announcements(_) => {
                     unreachable!("coverage with papers is persisted in the worker")
                 }
             }
@@ -415,7 +421,9 @@ impl Inbox {
             Reply::Edited { edit, data } => self.finish_edit(edit, data),
             Reply::Applied { request, data } => match data {
                 Ok((state, status)) => {
-                    self.complete_request(&request, status);
+                    if status != RefreshStatus::InProgress {
+                        self.complete_request(&request, status);
+                    }
                     self.replace_state(state);
                 }
                 Err(error) => {
@@ -786,6 +794,9 @@ impl Inbox {
 
     fn fail_write(&mut self, request: &CoverageRequest, reason: String) {
         if self.finish_request(request) {
+            // A failed first-page save can leave more pages queued. Cancel
+            // before Retry submits another check for the same checkpoint.
+            self.canceled.push_back(request.clone());
             self.write_failures
                 .insert(request.subject().to_owned(), reason);
         }
@@ -1305,6 +1316,7 @@ fn sync_follows(
                         id: stamp.id,
                         followed_at: stamp.at,
                         checkpoint: None,
+                        history_checked: false,
                         cursor: None,
                         sample: None,
                         pending_unread: Default::default(),

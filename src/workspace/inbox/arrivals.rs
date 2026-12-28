@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     discovery::{ArrivalBatch, ArrivalFilter, ArrivalRequest, Route},
-    openalex::inbox::{HISTORY_DAYS, PAGE_SIZE},
+    openalex::inbox::{HISTORY_DAYS, PAGE_SIZE, Sample},
     paper::{Paper, PaperId},
     taxonomy::subscription_route,
 };
@@ -78,14 +78,14 @@ impl Check {
             previous?.within_week(at.date())?
         } else {
             let since = checkpoint.map_or(at.date(), |_| follow.followed_at.date());
+            // A wider history sample owns its cursor, not the next refresh.
+            let ordinary = first_day(since, at.date());
             let from = follow
                 .sample
                 .as_ref()
                 .and_then(|sample| sample.from)
-                .map_or_else(
-                    || first_day(since, at.date()),
-                    |day| day.max(oldest_day(at.date())),
-                );
+                .map_or(ordinary, |day| day.max(ordinary));
+
             Cursor {
                 from,
                 through: at.date(),
@@ -233,6 +233,34 @@ impl super::Follow {
         cursor
     }
 
+    // A busy refresh can narrow the range used for daily counts. Keep
+    // older actions without treating a range offset as a single-day offset.
+    fn keep_older_days(&self, sample: &mut Sample, oldest: Date, from: Date) {
+        let Some(previous) = &self.sample else {
+            return;
+        };
+
+        for age in 0..HISTORY_DAYS {
+            let date = oldest.saturating_add(Duration::days(age));
+            if date >= from {
+                break;
+            }
+
+            if let Some(offset) = self.day_offset(date) {
+                sample.day_offsets.push((date, offset));
+            } else if self.cursor.is_some_and(|cursor| cursor.includes(date)) {
+                sample.day_offsets.push((date, 0));
+            }
+
+            if previous.unavailable_days.contains(&date) {
+                sample.unavailable_days.insert(date);
+            }
+            if previous.capped_day == Some(date) {
+                sample.capped_day = Some(date);
+            }
+        }
+    }
+
     fn commit_progress(&mut self, check: &Check, batch: &mut ArrivalBatch) {
         self.failed_at = None;
         if !check.continuation {
@@ -287,10 +315,12 @@ impl super::Follow {
                     });
             }
 
-            self.pending_unread
-                .retain(|_, date| *date >= check.page.from);
+            let oldest = oldest_day(check.checked_at.date());
+            self.keep_older_days(&mut sample, oldest, check.page.from);
+
             // Pending arrivals may fall outside the next metadata sample.
             // Keep them for the week, bounded like the retained inbox.
+            self.pending_unread.retain(|_, date| *date >= oldest);
             self.pending_unread.extend(batch.arrivals.clone());
             if self.pending_unread.len() > MAX_ARRIVALS {
                 let mut pending: Vec<_> = self
@@ -462,7 +492,16 @@ impl InboxState {
                 follow.sample = None;
                 follow.cursor = None;
             }
-            follow.commit_progress(check, &mut batch);
+
+            // A quiet first page may have been replaced by a wider sample.
+            // Its offsets are meaningful only in the range actually fetched.
+            let mut progress = check.clone();
+            if !check.continuation
+                && let Some(from) = batch.sample.as_ref().and_then(|sample| sample.from)
+            {
+                progress.page.from = from;
+            }
+            follow.commit_progress(&progress, &mut batch);
         }
 
         for work in batch.matched_known {
@@ -513,6 +552,7 @@ impl InboxState {
                     subjects: BTreeSet::new(),
                     announcement_subjects: BTreeSet::new(),
                     observed_at,
+                    history_sample: false,
                     seen_in_pdf_view: false,
                     read_state: if unread {
                         ReadState::Unread
@@ -612,7 +652,7 @@ impl Checks {
 mod tests {
     use super::*;
     use crate::workspace::inbox::feed::latest_day;
-    use crate::{discovery::Sources, openalex::inbox::Sample, paper::Paper};
+    use crate::{discovery::Sources, paper::Paper};
 
     const SUBJECT: &str = "field:17";
 
@@ -958,6 +998,86 @@ mod tests {
 
         state.acknowledge_arrivals(now, Sources::OpenAlex);
         assert_eq!(restart(&state).unseen_edition_count(), 0);
+    }
+
+    #[test]
+    fn a_wider_empty_subject_sample_keeps_its_range_for_paging_and_restart() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut state = InboxState::default();
+        state.follow(SUBJECT, now);
+        let initial = Check::new(&state, SUBJECT, now, false).unwrap();
+        let oldest = oldest_day(now.date());
+        assert!(initial.page.from > oldest);
+
+        let batch = ArrivalBatch {
+            sample: Some(Sample {
+                from: Some(oldest),
+                complete_days: [oldest].into(),
+                ..Sample::default()
+            }),
+            next: Some(PAGE_SIZE),
+            ..ArrivalBatch::default()
+        };
+        state.apply_arrivals(&initial, Ok(batch), now);
+
+        let state = restart(&state);
+        let more = Check::new(&state, SUBJECT, now, true).unwrap();
+        assert_eq!(more.page.from, oldest);
+        assert_eq!(more.page.start, PAGE_SIZE);
+
+        let refresh = Check::new(&state, SUBJECT, now, false).unwrap();
+        let request = refresh.request(1, &state);
+        assert_eq!(request.from, initial.page.from);
+        assert_eq!(request.previous_sample.from, Some(oldest));
+        assert!(request.previous_sample.complete_days.contains(&oldest));
+    }
+
+    #[test]
+    fn a_busy_refresh_keeps_older_day_actions_and_pending_arrivals_until_expiry() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let date = now.date() - Duration::days(4);
+        let oldest = oldest_day(now.date());
+        let mut state = InboxState::default();
+        state.follow(SUBJECT, now);
+        let initial = Check::new(&state, SUBJECT, now, false).unwrap();
+        let history = ArrivalBatch {
+            papers: (1..=5).map(|id| paper(id, date)).collect(),
+            sample: Some(Sample {
+                from: Some(oldest),
+                day_offsets: vec![(date, 0)],
+                ..Sample::default()
+            }),
+            arrivals: [("W6".into(), date)].into(),
+            ..ArrivalBatch::default()
+        };
+        state.apply_arrivals(&initial, Ok(history), now);
+
+        let refresh = Check::new(&state, SUBJECT, now, false).unwrap();
+        let busy = ArrivalBatch {
+            sample: Some(Sample {
+                from: Some(refresh.page.from),
+                day_offsets: vec![(now.date(), 0)],
+                ..Sample::default()
+            }),
+            ..ArrivalBatch::default()
+        };
+        state.apply_arrivals(&refresh, Ok(busy), now);
+        let mut state = restart(&state);
+        let mut view = super::super::view::InboxView::default();
+        view.open(&state);
+        assert!(view.fetch_target(&state, Some(date)).is_some());
+        assert!(Check::for_day(&state, SUBJECT, now, oldest).is_some());
+        assert!(Check::for_day(&state, SUBJECT, now + Duration::days(3), date).is_none());
+
+        let more = Check::for_day(&state, SUBJECT, now, date).unwrap();
+        let final_page = ArrivalBatch {
+            papers: vec![paper(6, date)],
+            ..ArrivalBatch::default()
+        };
+        state.apply_arrivals(&more, Ok(final_page), now);
+        assert!(!state.events["W6"].is_read());
+        assert!(view.fetch_target(&state, Some(date)).is_none());
+        assert!(view.fetch_target(&state, Some(now.date())).is_some());
     }
 
     #[test]

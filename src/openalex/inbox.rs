@@ -174,7 +174,7 @@ impl Worker {
 
     pub(super) async fn arrivals(
         &mut self,
-        request: ArrivalRequest,
+        mut request: ArrivalRequest,
         outgoing: &mpsc::Sender<ArrivalCompletion>,
     ) -> Result<ArrivalBatch, DiscoveryError> {
         if let ArrivalFilter::Doaj(key) = request.filter
@@ -195,12 +195,20 @@ impl Worker {
             return Err("Invalid publication date window or offset.".into());
         }
 
-        let url = request
+        let ordinary = request.from;
+        request.from = request.initial_start();
+        let mut url = request
             .cached_range(&self.pages)
             .unwrap_or_else(|| request.url());
         // Refresh the head on every check. Explicit continuations can reuse its metadata.
         if !request.continuation || !self.pages.contains(&url) {
-            let page = self.shared.load_page(url.clone()).await?;
+            let mut page = self.shared.load_page(url.clone()).await?;
+            if let Some(from) = request.replacement_start(&page, ordinary) {
+                request.from = from;
+                url = request.url();
+                page = self.shared.load_page(url.clone()).await?;
+            }
+
             if !request.continuation {
                 self.invalidate_subject(request.filter);
             }
@@ -265,6 +273,64 @@ struct Plan<'a> {
 }
 
 impl ArrivalRequest {
+    fn eligible(&self, work: &works::Work) -> bool {
+        self.include_without_pdf
+            || work
+                .article
+                .as_ref()
+                .is_some_and(|article| article.offers_pdf())
+            || !work.copies().is_empty()
+    }
+
+    fn initial_start(&self) -> Date {
+        // A still-quiet subject needs only one request on subsequent checks.
+        if !self.continuation
+            && let Some(from) = self.previous_sample.from
+        {
+            let oldest = self
+                .through
+                .saturating_sub(Duration::days(HISTORY_DAYS - 1));
+            return from.max(oldest).min(self.from);
+        }
+        self.from
+    }
+
+    fn replacement_start(&self, page: &Page, ordinary: Date) -> Option<Date> {
+        if self.from < ordinary {
+            // A deep page can hide the oldest recent day's exact count.
+            // Restore the ordinary range before scanning a newly busy feed.
+            let crowded = page.meta.count > PAGE_SIZE
+                && page
+                    .results
+                    .last()
+                    .and_then(|work| work.publication_date())
+                    .is_some_and(|date| date >= ordinary);
+            return crowded.then_some(ordinary);
+        }
+
+        self.history_start(page)
+    }
+
+    fn history_start(&self, page: &Page) -> Option<Date> {
+        let oldest = self
+            .through
+            .saturating_sub(Duration::days(HISTORY_DAYS - 1));
+        if self.continuation || self.from <= oldest || page.meta.count > page.results.len() {
+            return None;
+        }
+
+        // Keep the normal window for busy subjects. Narrow supplements
+        // rely on its exact counts to distinguish late additions from ties.
+        let has_candidates = page.results.iter().any(|work| {
+            work.key().is_some()
+                && work
+                    .publication_date()
+                    .is_some_and(|date| (self.from..=self.through).contains(&date))
+                && self.eligible(work)
+        });
+        (!has_candidates).then_some(oldest)
+    }
+
     fn plan<'a>(&self, page: &'a Page, through: Date, start: usize) -> Plan<'a> {
         let page_start = start - start % PAGE_SIZE;
         let end = page_start + PAGE_SIZE;
@@ -281,6 +347,7 @@ impl ArrivalRequest {
         let mut groups = BTreeMap::new();
         let mut oldest = through;
         let mut deferred_days = BTreeSet::new();
+        let mut newest_candidate = None;
 
         let mut known_per_day = BTreeMap::<Date, usize>::new();
         let mut seen_candidates = BTreeMap::<Date, Candidates>::new();
@@ -300,14 +367,16 @@ impl ArrivalRequest {
             }
 
             oldest = oldest.min(date);
-            let has_copy = work
-                .article
-                .as_ref()
-                .is_some_and(|article| article.offers_pdf())
-                || !work.copies().is_empty();
-            if (!has_copy && !self.include_without_pdf) || !sample.ids.insert(key.to_owned()) {
+            if !self.eligible(work) || !sample.ids.insert(key.to_owned()) {
                 continue;
             }
+
+            // Pages are newest first. If the head has no eligible recent
+            // work, check just its newest older day with the usual PDF cap.
+            // A supplement must not start a second lookback.
+            let newest = *newest_candidate.get_or_insert(date);
+            let sample_day = through == self.through && date == newest;
+
             if self.known.contains(key) {
                 *known_per_day.entry(date).or_default() += 1;
                 batch.matched_known.push(key.to_owned());
@@ -334,14 +403,15 @@ impl ArrivalRequest {
                 }
 
                 let retry = self.previous_sample.failed.contains(key);
-                if date >= recent && seen && !retry {
+                let check_now = date >= recent || sample_day;
+                if check_now && seen && !retry {
                     seen_candidates
                         .entry(date)
                         .or_default()
                         .push((offset, work));
                     continue;
                 }
-                if date < recent {
+                if !check_now {
                     deferred_days.insert(date);
                     batch.defer(offset, date);
                     continue;
@@ -916,6 +986,132 @@ mod tests {
         assert_eq!(retry.groups[&today][0].1.key(), Some("W2"));
         assert_eq!(retry.batch.arrivals, [("W4".into(), oldest)].into());
         assert_eq!(retry.batch.next, Some(1));
+    }
+
+    #[test]
+    fn only_an_exhausted_quiet_window_expands_and_busy_days_keep_their_counts() {
+        let mut check = request();
+        let today = check.through;
+        let third = today - Duration::days(2);
+        check.from = third;
+        let oldest = today - Duration::days(HISTORY_DAYS - 1);
+        let empty = page(&[], 0);
+        assert_eq!(check.history_start(&empty), Some(oldest));
+
+        check.continuation = true;
+        assert_eq!(check.history_start(&empty), None);
+        check.continuation = false;
+        check.from = oldest;
+        assert_eq!(check.history_start(&empty), None);
+
+        check.from = third;
+        assert_eq!(check.history_start(&page(&[("W2", today)], 1)), None);
+        let busy = page(&[("W2", third), ("W3", third)], 120);
+        assert_eq!(check.history_start(&busy), None);
+    }
+
+    #[test]
+    fn a_quiet_subject_that_turns_dense_still_detects_third_day_insertions() {
+        let mut check = request();
+        let today = check.through;
+        let third = today - Duration::days(2);
+        check.from = third;
+        let empty = page(&[], 0);
+        check.from = check.replacement_start(&empty, third).unwrap();
+        check.previous_sample = check.plan(&empty, today, 0).batch.sample.unwrap();
+        check.checkpoint = Some(today);
+
+        check.from = third;
+        check.from = check.initial_start();
+        assert!(check.from < third);
+        assert_eq!(check.replacement_start(&empty, third), None);
+        let crowded = page(&[("W1", today)], 360);
+        check.from = check.replacement_start(&crowded, third).unwrap();
+        assert_eq!(check.from, third);
+
+        let directory = tempfile::tempdir().unwrap();
+        let shared = Shared::new(
+            PdfCache::new(directory.path().to_owned()),
+            reqwest::Client::new(),
+            Quota::default(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (outgoing, _) = mpsc::channel();
+        check.include_without_pdf = true;
+
+        // Metadata-only rows exercise the scanner without PDF transfers.
+        let inspect = |request: &ArrivalRequest, first: usize, count: usize| {
+            let rows: Vec<_> = (first..first + PAGE_SIZE)
+                .map(|id| {
+                    json!({
+                        "id": format!("https://openalex.org/W{id}"),
+                        "title": "Late indexing",
+                        "language": "en",
+                        "publication_date": third.to_string()
+                    })
+                })
+                .collect();
+            let data = serde_json::from_value(json!({
+                "meta": {"count": count},
+                "results": rows
+            }))
+            .unwrap();
+            let scan = Scan {
+                request,
+                shared: &shared,
+                outgoing: &outgoing,
+                slots: Semaphore::new(MAX_PARALLEL_PDFS),
+            };
+            runtime.block_on(scan.inspect(&data, third, 0)).unwrap()
+        };
+
+        let first = inspect(&check, 4, 120);
+        check.previous_sample = first.sample.unwrap();
+        assert_eq!(check.previous_sample.daily_counts, [(third, 120)]);
+        let reordered = inspect(&check, 3, 120);
+        assert!(reordered.arrivals.is_empty());
+
+        check.previous_sample = reordered.sample.unwrap();
+        let inserted = inspect(&check, 2, 121);
+        assert_eq!(inserted.arrivals, [("W2".into(), third)].into());
+    }
+
+    #[test]
+    fn a_quiet_head_verifies_only_the_latest_older_day_within_the_existing_budget() {
+        let mut check = request();
+        let today = check.through;
+        let latest = today - Duration::days(4);
+        let older = latest.previous_day().unwrap();
+        let quiet = page(&[("W2", latest), ("W3", older)], 2);
+
+        for filter in [
+            ArrivalFilter::OpenAlex(OpenAlexFilter::Field("17")),
+            ArrivalFilter::Doaj("doaj:cardiology-and-cardiovascular-medicine"),
+            ArrivalFilter::EuropePmc("epmc:cardiology"),
+        ] {
+            check.filter = filter;
+            let plan = check.plan(&quiet, today, 0);
+            assert_eq!(plan.groups.len(), 1);
+            assert_eq!(plan.groups[&latest][0].1.key(), Some("W2"));
+            assert!(plan.supplement.is_none());
+            assert!(plan.batch.arrivals.is_empty());
+            assert_eq!(plan.batch.next, Some(1));
+        }
+
+        check.previous_sample = check.plan(&quiet, today, 0).batch.sample.unwrap();
+        check.checkpoint = Some(today);
+        check.known.insert("W2".into());
+        let updated = page(&[("W4", latest), ("W2", latest), ("W3", older)], 3);
+        let plan = check.plan(&updated, today, 0);
+        assert_eq!(plan.batch.arrivals, [("W4".into(), latest)].into());
+        assert_eq!(plan.batch.matched_known, ["W2"]);
+
+        let active = page(&[("W5", today), ("W3", older)], 2);
+        let plan = check.plan(&active, today, 0);
+        assert_eq!(plan.groups.len(), 1);
+        assert!(plan.groups.contains_key(&today));
     }
 
     #[test]

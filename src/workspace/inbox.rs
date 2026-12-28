@@ -61,6 +61,8 @@ struct Follow {
     id: Uuid,
     followed_at: OffsetDateTime,
     checkpoint: Option<OffsetDateTime>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    history_checked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cursor: Option<arrivals::Cursor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +80,8 @@ pub struct InboxEvent {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     announcement_subjects: BTreeSet<String>,
     pub observed_at: OffsetDateTime,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    history_sample: bool,
     pub read_state: ReadState,
     // A PDF-only visit can skip older metadata records in the same edition.
     #[serde(default)]
@@ -105,7 +109,7 @@ impl InboxEvent {
     }
 
     fn feed_date(&self) -> Date {
-        if self.verified_external() {
+        if self.history_sample || self.verified_external() {
             self.event_time().to_offset(UtcOffset::UTC).date()
         } else {
             self.arrival_date()
@@ -165,6 +169,7 @@ impl InboxEvent {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum RefreshStatus {
+    InProgress,
     Complete,
     Limited(String),
     Offline(String),
@@ -195,6 +200,7 @@ impl InboxState {
                 id: Uuid::new_v4(),
                 followed_at,
                 checkpoint: None,
+                history_checked: false,
                 cursor: None,
                 sample: None,
                 pending_unread: BTreeMap::new(),
@@ -363,12 +369,21 @@ impl InboxState {
             return None;
         }
 
+        // Older empty profiles have a checkpoint but have never sampled history.
+        let seed_if_empty = !follow.history_checked
+            && !self.events.values().any(|event| {
+                event.subjects.contains(subject)
+                    && (self.include_without_pdf || event.paper.id.has_pdf())
+            });
+
         Some(CoverageRequest {
             check_id: Uuid::new_v4(),
             subject: subject.to_owned(),
             follow_id: follow.id,
             followed_at: follow.followed_at,
             checkpoint: follow.checkpoint,
+            seed_if_empty,
+            include_without_pdf: self.include_without_pdf,
             through,
         })
     }
@@ -388,16 +403,23 @@ impl InboxState {
             return RefreshStatus::Stale;
         }
 
-        let (papers, complete) = match result {
-            CoverageResult::Complete(papers) => (papers, true),
-            CoverageResult::Announcements(papers) => (papers, false),
+        let partial = matches!(result, CoverageResult::Progress(_));
+        let (papers, history, submitted) = match result {
+            CoverageResult::Progress(papers) => (papers, None, true),
+            CoverageResult::Complete(papers) => (papers, None, true),
+            CoverageResult::WithHistory { covered, history } => (covered, Some(history), true),
+            CoverageResult::Announcements(papers) => (papers, None, false),
             CoverageResult::Limited { reason } => return RefreshStatus::Limited(reason),
             CoverageResult::Offline(reason) => return RefreshStatus::Offline(reason),
             CoverageResult::Failed(reason) => return RefreshStatus::Failed(reason),
         };
 
-        for paper in papers {
-            if !complete && !paper.categories.contains(&request.subject) {
+        let sampled = history.is_some();
+        let covered = papers.into_iter().map(|paper| (paper, false));
+        let older = history.into_iter().flatten().map(|paper| (paper, true));
+
+        for (paper, history_sample) in covered.chain(older) {
+            if !submitted && !paper.categories.contains(&request.subject) {
                 continue;
             }
 
@@ -409,17 +431,18 @@ impl InboxState {
                     subjects: BTreeSet::new(),
                     announcement_subjects: BTreeSet::new(),
                     observed_at,
+                    history_sample,
                     seen_in_pdf_view: false,
                     read_state: ReadState::Baseline,
                 }),
                 Entry::Occupied(entry) => {
                     let event = entry.into_mut();
-                    event.merge_metadata(paper, complete);
+                    event.merge_metadata(paper, submitted);
                     event
                 }
             };
 
-            if !complete {
+            if !submitted {
                 if !event.subjects.contains(&request.subject) {
                     event.announcement_subjects.insert(request.subject.clone());
                 }
@@ -431,18 +454,24 @@ impl InboxState {
             let new_match = event.subjects.insert(request.subject.clone());
             // The API can index an older submission after a complete baseline.
             let appeared_after_baseline = follow.checkpoint.is_some() && new_match;
-            let is_new = submitted_after_follow || appeared_after_baseline;
+            let is_new = !history_sample && (submitted_after_follow || appeared_after_baseline);
 
             if is_new && event.read_state == ReadState::Baseline {
                 event.read_state = ReadState::Unread;
             }
         }
 
-        if !complete {
+        if partial {
+            return RefreshStatus::InProgress;
+        }
+        if !submitted {
             // Daily announcements include replacements and cannot certify the submitted-date range.
             return RefreshStatus::Limited("Only daily announcements are available".into());
         }
 
+        // A metadata-only result in the inclusive view must still allow
+        // a first readable sample if the user later switches to PDFs.
+        follow.history_checked |= sampled || !request.include_without_pdf;
         follow.checkpoint = Some(request.through);
         RefreshStatus::Complete
     }

@@ -958,7 +958,7 @@ impl InboxView {
             return;
         }
 
-        if let Some(message) = self.empty_label(state).filter(|_| !body.is_empty()) {
+        if let Some(message) = self.empty_label(state, status).filter(|_| !body.is_empty()) {
             frame.render_widget(Line::styled(message, theme::muted()), line_at(body, 0));
         }
 
@@ -1028,7 +1028,7 @@ impl InboxView {
         );
     }
 
-    fn empty_label(&self, state: &InboxState) -> Option<&'static str> {
+    fn empty_label(&self, state: &InboxState, status: &Status) -> Option<&'static str> {
         if !self.rows.is_empty() {
             return None;
         }
@@ -1039,10 +1039,25 @@ impl InboxView {
             return Some("Marked read");
         }
 
-        if let Some(subjects) = &self.subjects {
-            if subjects.is_empty() {
-                return Some("No subjects selected");
+        if self.subjects.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Some("No subjects selected");
+        }
+
+        if !state.follows.is_empty() {
+            if status.retry {
+                return Some(if self.unread_only {
+                    "No cached unread papers"
+                } else {
+                    "No cached papers"
+                });
             }
+
+            if status.checking.is_some() && !self.unread_only {
+                return None;
+            }
+        }
+
+        if let Some(subjects) = &self.subjects {
             if subjects.len() > 1 {
                 return Some(if self.unread_only {
                     "No unread papers for these subjects"
@@ -1058,7 +1073,7 @@ impl InboxView {
             });
         }
 
-        if self.unread_only && !state.events.is_empty() {
+        if self.unread_only && (!state.events.is_empty() || !state.follows.is_empty()) {
             return Some("No unread papers");
         }
 
@@ -1066,7 +1081,7 @@ impl InboxView {
             .follows
             .values()
             .any(|follow| follow.checkpoint.is_some())
-            .then_some("No papers yet")
+            .then_some("No recent papers")
     }
 
     fn draw_header(
@@ -1608,6 +1623,14 @@ impl InboxView {
         if !is_drawn(Command::Refresh) && retry {
             controls.push(("r", refresh, Command::Refresh));
         }
+
+        if self.rows.is_empty()
+            && !self.unread_only
+            && state.follows.keys().any(|key| self.matches_subject(key))
+        {
+            controls.push(("b", "Browse", Command::Browse));
+        }
+
         if let Some(event) = event {
             if !hits.inline_preview {
                 controls.push(("p", "Preview", Command::Preview));
