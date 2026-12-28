@@ -353,7 +353,7 @@ fn compact_findings_scroll_by_track_drag_and_page_key() {
         .unwrap();
     wait_for_discovery_text(&mut workspace, "Start of findings.");
 
-    let mut terminal = Terminal::new(TestBackend::new(55, 18)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(55, 19)).unwrap();
     let heading = find_label_after_draw(&workspace, &mut terminal, "Abstract only");
     let buffer = terminal.backend().buffer();
     let findings_position = |symbol| {
@@ -383,19 +383,19 @@ fn compact_findings_scroll_by_track_drag_and_page_key() {
         below_track,
         MouseEventKind::Up(MouseButton::Left),
     ));
-    let bottom = render(&workspace, 55, 18);
+    let bottom = render(&workspace, 55, 19);
     assert!(bottom.contains("End of findings."), "{bottom}");
 
     for _ in 0..response.len() {
         press(&mut workspace, KeyCode::PageUp);
     }
-    let top = render(&workspace, 55, 18);
+    let top = render(&workspace, 55, 19);
     assert!(top.contains("Start of findings."), "{top}");
     assert!(!top.contains("End of findings."), "{top}");
 
     let wide = render(&workspace, 132, 42);
     assert!(wide.contains("End of findings."), "{wide}");
-    assert!(!wide.contains('▐'), "{wide}");
+    assert!(!below_tabs(&wide).contains('▐'), "{wide}");
 
     let heading = find_label_after_draw(&workspace, &mut terminal, "Abstract only");
     let paper_track = Position::new(thumb.x, heading.y - 1);
@@ -2448,14 +2448,14 @@ fn wide_browse_fills_the_content_area_beside_the_sidebar() {
 
     assert!(sidebar.x < subjects.x);
     assert_eq!(browse.x, subjects.x);
-    assert_eq!(browse.y, buffer.area.y + 2);
+    assert_eq!(browse.y, buffer.area.y + 3);
     assert_eq!(sort.y, browse.y + 2);
     assert_eq!(sort.y, date.y);
     assert!(sort.x < date.x);
     assert_eq!(sort, loading_sort);
     assert_eq!(date, loading_date);
     assert_eq!(subjects.y, sort.y + 2);
-    let border = Position::new(browse.x - 1 - theme::PANEL_PADDING, buffer.area.y);
+    let border = Position::new(browse.x - 1 - theme::PANEL_PADDING, buffer.area.y + 1);
     assert_eq!(buffer[border].symbol(), "┌");
     assert_eq!(buffer[border].fg, theme::ACCENT);
     assert_eq!(buffer[(browse.x, browse.y - 1)].symbol(), " ");
@@ -2795,7 +2795,7 @@ fn aligned_browse_headings_keep_their_spacer_when_details_just_fit() {
         result: Ok(FeedResults::Announcements(parse_feed(PAPERS).unwrap())),
     });
 
-    for height in [25, 26, 27, 28] {
+    for height in [26, 27, 28, 29] {
         let mut terminal = Terminal::new(TestBackend::new(160, height)).unwrap();
         let preview = find_label_after_draw(&workspace, &mut terminal, "Preview");
         let buffer = terminal.backend().buffer();
@@ -2812,7 +2812,7 @@ fn aligned_browse_headings_keep_their_spacer_when_details_just_fit() {
         assert_eq!(search.y, filter.y);
         assert_eq!(
             paper.y,
-            subjects.y + if height == 25 { 4 } else { 6 },
+            subjects.y + if height == 26 { 4 } else { 6 },
             "160 by {height}"
         );
         assert_eq!(buffer[(paper.x, subjects.y + 1)].symbol(), " ");
@@ -3114,7 +3114,7 @@ fn expanded_field_ends_immediately_before_the_next_field() {
 
 #[test]
 fn subjects_background_fills_the_list_through_its_last_visible_row() {
-    for (width, height, list_width) in [(132, 57, 29), (61, 43, 55)] {
+    for (width, height, list_width) in [(132, 57, 29), (61, 44, 55)] {
         let mut workspace = Workspace::default();
         open_shortcut(&mut workspace);
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -3186,7 +3186,7 @@ fn subject_labels_keep_their_wrap_when_the_scrollbar_appears() {
 
         terminal.draw(|frame| workspace.draw(frame)).unwrap();
         let before = label_rows(terminal.backend().buffer());
-        assert!(!terminal.backend().to_string().contains(['▐', '▕']));
+        assert!(!below_tabs(&terminal.backend().to_string()).contains(['▐', '▕']));
         assert!(mouse_at(
             &mut workspace,
             &mut terminal,
@@ -3196,7 +3196,7 @@ fn subject_labels_keep_their_wrap_when_the_scrollbar_appears() {
 
         let _ = find_label_after_draw(&workspace, &mut terminal, "cs.AI");
         let after = label_rows(terminal.backend().buffer());
-        assert!(terminal.backend().to_string().contains(['▐', '▕']));
+        assert!(below_tabs(&terminal.backend().to_string()).contains(['▐', '▕']));
         assert_eq!(before, after, "{width} by {height}");
 
         assert!(mouse_at(
@@ -3207,7 +3207,7 @@ fn subject_labels_keep_their_wrap_when_the_scrollbar_appears() {
         ));
         terminal.draw(|frame| workspace.draw(frame)).unwrap();
         assert_eq!(label_rows(terminal.backend().buffer()), before);
-        assert!(!terminal.backend().to_string().contains(['▐', '▕']));
+        assert!(!below_tabs(&terminal.backend().to_string()).contains(['▐', '▕']));
     }
 }
 
@@ -3244,7 +3244,7 @@ fn wrapped_subject_continuation_aligns_and_clicks_the_same_subject() {
     open_shortcut(&mut workspace);
     expand_computer_science(&mut workspace);
 
-    let mut terminal = Terminal::new(TestBackend::new(110, 28)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(110, 29)).unwrap();
     terminal.draw(|frame| workspace.draw(frame)).unwrap();
     let buffer = terminal.backend().buffer();
     let first_line = find_label(buffer, "Artificial");
@@ -6097,11 +6097,17 @@ fn discover_papers_show_a_track_only_when_the_rendered_rows_overflow() {
     complete_numbered_results(&mut workspace, request, 3, 2);
 
     let compact = render(&workspace, 54, 14);
-    assert!(compact.contains('▐'), "Expected a Herdr thumb in {compact}");
+    assert!(
+        below_tabs(&compact).contains('▐'),
+        "Expected a Herdr thumb in {compact}"
+    );
     assert!(compact.contains('▕'), "Expected a Herdr track in {compact}");
 
     let tall = render(&workspace, 54, 100);
-    assert!(!tall.contains('▐'), "All papers should fit in {tall}");
+    assert!(
+        !below_tabs(&tall).contains('▐'),
+        "All papers should fit in {tall}"
+    );
     assert!(!tall.contains('▕'), "All papers should fit in {tall}");
 }
 
@@ -6262,19 +6268,19 @@ fn loading_at_the_end_is_not_a_paper() {
 #[test]
 fn verified_papers_use_the_last_row_for_a_clickable_wrapped_title() {
     let (mut workspace, _) = stream_verified_papers();
-    let mut terminal = Terminal::new(TestBackend::new(58, 19)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(58, 20)).unwrap();
     let partial = find_label_after_draw(&workspace, &mut terminal, "Paper 4");
     let area = terminal.backend().buffer().area;
     let (_, bottom) = scrollbar_endpoints(&workspace, &mut terminal);
     assert_eq!(partial.y, bottom.y);
 
     assert!(send_mouse(&mut workspace, area, partial, LEFT_CLICK));
-    let selected = render(&workspace, 58, 19);
+    let selected = render(&workspace, 58, 20);
     assert!(selected.contains("(4/7)"), "{selected}");
     assert!(selected.contains("uncertainty"), "{selected}");
 
     press(&mut workspace, KeyCode::Down);
-    let next = render(&workspace, 58, 19);
+    let next = render(&workspace, 58, 20);
     assert!(next.contains("(5/7)"), "{next}");
 }
 
@@ -6520,13 +6526,21 @@ fn category_scrollbar_hides_after_filtering_and_reappears_when_cleared() {
     press(&mut workspace, KeyCode::Enter);
     let filtered = render(&workspace, 52, 18);
     assert!(filtered.contains("Astrophysics of Galaxies"), "{filtered}");
-    assert!(!filtered.contains(['▐', '▕']), "{filtered}");
+    assert!(!below_tabs(&filtered).contains(['▐', '▕']), "{filtered}");
 
     press(&mut workspace, KeyCode::Char('f'));
     let _ = workspace.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
     press(&mut workspace, KeyCode::Enter);
     let cleared = render(&workspace, 52, 18);
-    assert!(cleared.contains('▐') && cleared.contains('▕'), "{cleared}");
+    assert!(
+        below_tabs(&cleared).contains('▐') && cleared.contains('▕'),
+        "{cleared}"
+    );
+}
+
+// The leading edge of the paper strip uses the same glyph as a scrollbar thumb.
+fn below_tabs(screen: &str) -> &str {
+    screen.split_once('\n').unwrap().1
 }
 
 fn scrollbar_endpoints(
@@ -6535,11 +6549,16 @@ fn scrollbar_endpoints(
 ) -> (Position, Position) {
     terminal.draw(|frame| workspace.draw(frame)).unwrap();
     let buffer = terminal.backend().buffer();
-    let x = find_label(buffer, "▐").x;
-    let mut rows = buffer
+    let x = buffer
         .area
         .rows()
-        .map(|row| Position::new(x, row.y))
+        .skip(1)
+        .flat_map(|row| row.positions())
+        .find(|&point| buffer[point].symbol() == "▐")
+        .expect("scrollbar thumb below the tab strip")
+        .x;
+    let mut rows = (buffer.area.top() + 1..buffer.area.bottom())
+        .map(|y| Position::new(x, y))
         .filter(|&point| matches!(buffer[point].symbol(), "▐" | "▕"));
     let first = rows.next().unwrap();
     let last = rows.next_back().unwrap();
@@ -6574,7 +6593,7 @@ fn favorites_and_rank_controls_keep_the_paper_scrollbar_in_sync() {
     ));
     let favorites = render(&workspace, 56, 19);
     assert_galaxies_favorite(&favorites);
-    assert!(!favorites.contains(['▐', '▕']), "{favorites}");
+    assert!(!below_tabs(&favorites).contains(['▐', '▕']), "{favorites}");
     assert!(workspace.take_discovery_update().is_none());
 
     press(&mut workspace, KeyCode::Tab);
@@ -6620,7 +6639,7 @@ fn favorites_and_rank_controls_keep_the_paper_scrollbar_in_sync() {
     complete(&mut workspace, week, EMPTY);
     let filtered = render(&workspace, 56, 19);
     assert!(filtered.contains("No papers found"), "{filtered}");
-    assert!(!filtered.contains(['▐', '▕']), "{filtered}");
+    assert!(!below_tabs(&filtered).contains(['▐', '▕']), "{filtered}");
 }
 
 #[test]
@@ -7029,7 +7048,7 @@ fn mixed_favorites_keep_their_columns_when_scrolling() {
         ("cs.CGCA", "Computer"),
     ];
 
-    for (width, height, continuation) in [(141, 35, "Intelligence"), (58, 18, "Design")] {
+    for (width, height, continuation) in [(141, 35, "Intelligence"), (58, 19, "Design")] {
         let mut workspace = Workspace::default();
         open_shortcut(&mut workspace);
         for (code, _) in subjects {
@@ -7895,7 +7914,7 @@ fn a_single_star_controls_subject_membership_and_sidebar_visibility() {
 
 #[test]
 fn computer_science_siblings_keep_their_name_column_when_expanding_and_starring() {
-    for (width, height) in [(141, 35), (58, 18)] {
+    for (width, height) in [(141, 35), (58, 19)] {
         let mut workspace = Workspace::default();
         open_shortcut(&mut workspace);
         expand_computer_science(&mut workspace);

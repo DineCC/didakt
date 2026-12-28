@@ -202,7 +202,7 @@ fn arrival_days_are_collapsible_and_publication_stays_on_the_paper_row() {
 fn subject_search_and_date_jump_find_deduplicated_cross_listings() {
     let profile = tempfile::tempdir().unwrap();
     let mut workspace = seeded_arrival_workspace(&profile.path().join("library"));
-    let (width, height) = (78, 27);
+    let (width, height) = (78, 29);
     wait(&mut workspace, |workspace| {
         render(workspace, width, height).contains("Recent arrival")
     });
@@ -542,7 +542,7 @@ fn a_one_row_inbox_keeps_the_selected_date_clickable() {
 
     let mut workspace = Workspace::with_profile(library, profile.path().join("pdf")).unwrap();
     open_inbox(&mut workspace);
-    let (width, height) = (80, 5);
+    let (width, height) = (80, 6);
     wait(&mut workspace, |workspace| {
         render(workspace, width, height).contains("▌│• Today paper 1")
     });
@@ -783,7 +783,7 @@ fn refresh_keeps_a_detached_viewport_when_a_new_paper_pushes_its_anchor_past_fiv
 
     let mut workspace = Workspace::with_profile(library, pdf).unwrap();
     open_inbox(&mut workspace);
-    let (width, height) = (62, 7);
+    let (width, height) = (62, 8);
     wait(&mut workspace, |workspace| {
         render(workspace, width, height).contains("▌│• Inbox fixture 01")
     });
@@ -1000,7 +1000,13 @@ fn opening_leaves_the_paper_unread_until_an_explicit_mark() {
     assert!(store.load().unwrap().events()["2501.01234"].is_read());
     let filtered = render(&workspace, 80, 24);
     assert!(filtered.contains("Marked read"), "{filtered}");
-    assert!(!filtered.contains("Galaxies"), "{filtered}");
+    assert!(
+        !filtered
+            .lines()
+            .skip(1)
+            .any(|line| line.contains("Galaxies")),
+        "{filtered}"
+    );
 
     click_label(&mut workspace, 80, 24, "Show all");
     assert!(render(&workspace, 80, 24).contains("▌│  Galaxies"));

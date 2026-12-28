@@ -1119,6 +1119,76 @@ fn keyboard_citation_can_be_followed_from_the_active_line_and_undone() {
     assert_eq!(fs::read_to_string(profile.notes_path(1)).unwrap(), "tail");
 }
 
+fn follow_citation(workspace: &mut Workspace, text: &str, paper: &Paper, page: usize) {
+    assert!(workspace.handle_paste(text.into()));
+    prefix(workspace, 'g');
+    press(workspace, KeyCode::Enter);
+    wait_for_document(workspace, &paper.id);
+    assert_eq!(workspace.active_document().unwrap().2.page, page);
+}
+
+#[test]
+fn closing_either_nested_citation_under_browse_keeps_the_notebook_available() {
+    for close_parent in [false, true] {
+        close_nested_citation(close_parent);
+    }
+}
+
+fn close_nested_citation(close_parent: bool) {
+    let profile = Profile::new();
+    let first = save_citation_paper(&profile, 1);
+    let second = save_citation_paper(&profile, 2);
+    let (mut workspace, _path) = edit_original_notebook(&profile);
+    let first_link = "[First](didakt://arxiv/astro-ph%2F0601001/v1?p=2)";
+    let second_link = "[Second](didakt://arxiv/astro-ph%2F0601001/v2?p=3)";
+
+    follow_citation(&mut workspace, first_link, &first, 2);
+    toggle_notes(&mut workspace);
+    follow_citation(&mut workspace, second_link, &second, 3);
+
+    prefix(&mut workspace, 'n');
+    let area = Rect::new(0, 0, 160, 32);
+    let browse = screen_at(&workspace, area.width, area.height);
+    let row = browse.lines().next().unwrap();
+    let target = if close_parent {
+        "Study edition 1"
+    } else {
+        "Study edition 2"
+    };
+    let x = row.find(target).expect(row);
+    let menu = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: row[..x].chars().count() as u16,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(workspace.handle_mouse(menu, area));
+    assert!(screen_at(&workspace, area.width, area.height).contains("Close all"));
+    press(&mut workspace, KeyCode::Down);
+    press(&mut workspace, KeyCode::Enter);
+    assert!(screen(&workspace).contains("Subjects"));
+
+    press(&mut workspace, KeyCode::Esc);
+    if close_parent {
+        wait_for_document(&mut workspace, &second.id);
+        prefix(&mut workspace, 'p');
+        press(&mut workspace, KeyCode::Esc);
+        wait_for_text(&mut workspace, "First");
+        prefix(&mut workspace, ']');
+        wait_for_document(&mut workspace, &second.id);
+        prefix(&mut workspace, 'p');
+        press(&mut workspace, KeyCode::Esc);
+        wait_for_text(&mut workspace, "First");
+        return;
+    }
+
+    wait_for_document(&mut workspace, &first.id);
+    assert!(workspace.handle_paste("?".into()));
+    prefix(&mut workspace, 'p');
+    press(&mut workspace, KeyCode::Esc);
+    wait_for_text(&mut workspace, "p. 2  Study edition 1");
+}
+
 #[test]
 fn revisiting_an_edition_restores_each_cited_page_and_the_notebook_editor() {
     let profile = Profile::new();
@@ -1129,19 +1199,11 @@ fn revisiting_an_edition_restores_each_cited_page_and_the_notebook_editor() {
     let second_link = "[Second](didakt://arxiv/astro-ph%2F0601001/v2?p=3)";
     let revisit = "[Again](didakt://arxiv/astro-ph%2F0601001/v1?p=1)";
 
-    let follow = |workspace: &mut Workspace, text: &str, paper: &Paper, page: usize| {
-        assert!(workspace.handle_paste(text.into()));
-        prefix(workspace, 'g');
-        press(workspace, KeyCode::Enter);
-        wait_for_document(workspace, &paper.id);
-        assert_eq!(workspace.active_document().unwrap().2.page, page);
-    };
-
-    follow(&mut workspace, first_link, &first, 2);
+    follow_citation(&mut workspace, first_link, &first, 2);
     toggle_notes(&mut workspace);
-    follow(&mut workspace, second_link, &second, 3);
+    follow_citation(&mut workspace, second_link, &second, 3);
     press_control(&mut workspace, 'j');
-    follow(&mut workspace, revisit, &first, 1);
+    follow_citation(&mut workspace, revisit, &first, 1);
 
     press_control(&mut workspace, 'j');
     type_text(&mut workspace, "!");
@@ -1707,7 +1769,7 @@ fn compact_notebook_source_links_open_on_click_and_return_to_the_preview() {
         screen(workspace).contains("Read one")
     });
 
-    let compact = Rect::new(0, 0, 55, 13);
+    let compact = Rect::new(0, 0, 55, 14);
     for invalid in ["Page zero", "External"] {
         click_label_at(&mut workspace, invalid, compact);
         let preview = screen_at(&workspace, compact.width, compact.height);
@@ -1722,13 +1784,13 @@ fn compact_notebook_source_links_open_on_click_and_return_to_the_preview() {
         screen_at(workspace, compact.width, compact.height).contains("Read one")
     });
     press(&mut workspace, KeyCode::Char('g'));
-    assert!(screen_at(&workspace, 36, 7).contains("p. 2  Untitled paper"));
+    assert!(screen_at(&workspace, 36, 8).contains("p. 2  Untitled paper"));
     press(&mut workspace, KeyCode::Down);
     press(&mut workspace, KeyCode::Enter);
     // The first visit established the page limit. Enter stays in Sources.
     wait_for_text(&mut workspace, "Page 88 unavailable. PDF has 3 physical");
     assert!(workspace.active_document().is_none());
-    let returned = screen_at(&workspace, 36, 7);
+    let returned = screen_at(&workspace, 36, 8);
     assert!(returned.contains("❯ Page 88 unavailable"), "{returned}");
     press(&mut workspace, KeyCode::Down);
     press(&mut workspace, KeyCode::Enter);
@@ -3752,7 +3814,10 @@ fn all_notes_project_picker_tracks_the_visible_choice_through_scroll_and_resize(
     press(&mut workspace, KeyCode::Char('f'));
     let first = render(&workspace);
     assert!(first.contains("All projects"), "{first}");
-    assert!(first.contains('▐'), "{first}");
+    assert!(
+        first.lines().skip(1).any(|row| row.contains('▐')),
+        "{first}"
+    );
 
     press(&mut workspace, KeyCode::End);
     let last = render(&workspace);
@@ -5112,6 +5177,70 @@ fn all_notes_filters_cross_listed_papers_and_project_notebooks_by_followed_subje
     assert!(screen(&workspace).contains("Shared notebook"));
     assert!(screen(&workspace).contains("1 note"));
     assert_eq!(fs::read_to_string(favorites).unwrap(), follows);
+}
+
+#[test]
+fn paper_tabs_return_the_same_editor_to_all_notes() {
+    let profile = Profile::new();
+    let path = profile.notes_path(1);
+    fs::write(&path, "observation").unwrap();
+
+    let mut workspace = profile.workspace();
+    open(&mut workspace, profile.paper(1));
+    open_all_notes(&mut workspace);
+    press(&mut workspace, KeyCode::Enter);
+    assert!(workspace.handle_paste("First ".into()));
+
+    prefix(&mut workspace, ']');
+    wait_for_document(&mut workspace, &profile.paper(1).id);
+    prefix(&mut workspace, '2');
+    assert!(workspace.handle_paste("new ".into()));
+    prefix(&mut workspace, 'p');
+    press(&mut workspace, KeyCode::Esc);
+
+    assert!(workspace.active_document().is_none());
+    assert!(workspace.handle_paste("field ".into()));
+    press(&mut workspace, KeyCode::Esc);
+    wait_for_text(&mut workspace, "All types");
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "First new field observation"
+    );
+}
+
+#[test]
+fn closing_a_reader_from_browse_returns_to_the_all_notes_caret() {
+    let profile = Profile::new();
+    let path = profile.notes_path(1);
+    fs::write(&path, "observation").unwrap();
+    let mut workspace = profile.workspace();
+    open(&mut workspace, profile.paper(1));
+    open_all_notes(&mut workspace);
+    press(&mut workspace, KeyCode::Enter);
+    assert!(workspace.handle_paste("First ".into()));
+
+    prefix(&mut workspace, ']');
+    prefix(&mut workspace, 'n');
+    let area = Rect::new(0, 0, 120, 28);
+    let browse = screen_at(&workspace, area.width, area.height);
+    let title = browse.lines().next().unwrap();
+    let x = title.find('▐').unwrap();
+    let menu = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: title[..x].chars().count() as u16 + 2,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(workspace.handle_mouse(menu, area));
+    assert!(screen_at(&workspace, area.width, area.height).contains("Close all"));
+    press(&mut workspace, KeyCode::Down);
+    press(&mut workspace, KeyCode::Enter);
+    assert!(screen(&workspace).contains("Find papers"));
+
+    press(&mut workspace, KeyCode::Esc);
+    assert!(workspace.handle_paste("field ".into()));
+    press(&mut workspace, KeyCode::Esc);
+    assert_eq!(fs::read_to_string(path).unwrap(), "First field observation");
 }
 
 #[test]

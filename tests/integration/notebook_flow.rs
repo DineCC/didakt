@@ -80,6 +80,128 @@ fn browse_after_restoring_a_cited_tab_returns_to_the_latest_reader() {
     assert_eq!(workspace.active_document().unwrap().0.id, third.id);
 }
 
+fn close_source_under_browse(workspace: &mut Workspace, action: &str) {
+    prefix(workspace, 'n');
+    let browse = wait_for_text(workspace, "Subjects");
+    let first = browse.lines().next().unwrap();
+    let start = first.find("Measuring").unwrap();
+    let menu = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: Line::raw(&first[..start]).width() as u16,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(workspace.handle_mouse(menu, WIDE));
+    wait_for_text(workspace, "Close all but pinned");
+    key(workspace, KeyCode::Down);
+    if action == "Close all but pinned" {
+        key(workspace, KeyCode::Down);
+        key(workspace, KeyCode::Down);
+    }
+    key(workspace, KeyCode::Enter);
+    assert!(draw(workspace, WIDE).contains("Subjects"));
+}
+
+#[test]
+fn opening_another_notebook_from_browse_discards_the_closed_sources_return() {
+    let fixture = Fixture::new();
+    let original = "[Replication notes](didakt://arxiv/2610.90002/v1?p=1)";
+    fixture.write_notebook(original);
+    let other = fixture
+        .store
+        .apply_project(ProjectCommand::Create {
+            name: "Replication group".into(),
+            papers: Vec::new(),
+        })
+        .unwrap()
+        .id;
+    let path = fixture
+        .library
+        .join("workspace/projects")
+        .join(other.to_string())
+        .join("notebook.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "Other project").unwrap();
+
+    let mut workspace = fixture.workspace();
+    open_notebook(&mut workspace);
+    click(&mut workspace, "Replication notes");
+    wait_for_page(&mut workspace, 1);
+    close_source_under_browse(&mut workspace, "Close");
+
+    // Expand the last project and select its notebook directly from Browse.
+    prefix(&mut workspace, 'r');
+    for code in [
+        KeyCode::End,
+        KeyCode::Up,
+        KeyCode::Right,
+        KeyCode::End,
+        KeyCode::Up,
+        KeyCode::Enter,
+    ] {
+        key(&mut workspace, code);
+    }
+    wait_for_text(&mut workspace, "Replication group / Notebook");
+    wait_for_text(&mut workspace, "Other project");
+    key(&mut workspace, KeyCode::Char('e'));
+    assert!(workspace.handle_paste("Updated ".into()));
+    key(&mut workspace, KeyCode::Esc);
+    workspace.finish_notes().unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "Updated Other project");
+    assert_eq!(
+        fs::read_to_string(fixture.notebook_path()).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn closing_a_covered_notebook_source_keeps_the_notebook_available() {
+    for action in ["Close", "Close all but pinned"] {
+        let fixture = Fixture::new();
+        fixture.write_notebook("[Replication notes](didakt://arxiv/2610.90002/v1?p=1)");
+        let mut workspace = fixture.workspace();
+        workspace.open(fixture.a.clone());
+        wait_for_page(&mut workspace, 2);
+        prefix(&mut workspace, 'P');
+
+        open_notebook(&mut workspace);
+        click(&mut workspace, "Replication notes");
+        wait_for_page(&mut workspace, 1);
+        close_source_under_browse(&mut workspace, action);
+
+        key(&mut workspace, KeyCode::Esc);
+        wait_for_text(&mut workspace, "Replication notes");
+        prefix(&mut workspace, ']');
+        wait_for_page(&mut workspace, 2);
+        key(&mut workspace, KeyCode::Esc);
+        wait_for_text(&mut workspace, "Replication notes");
+    }
+}
+
+#[test]
+fn paper_tabs_return_to_the_project_notebook_after_switching_readers() {
+    let fixture = Fixture::new();
+    fixture.write_notebook("Independent replication");
+    let mut workspace = fixture.workspace();
+    workspace.open(fixture.a.clone());
+    wait_for_page(&mut workspace, 2);
+    workspace.open(fixture.b.clone());
+    wait_for_page(&mut workspace, 3);
+
+    open_notebook(&mut workspace);
+    wait_for_text(&mut workspace, "Independent replication");
+    prefix(&mut workspace, ']');
+    wait_for_page(&mut workspace, 2);
+    prefix(&mut workspace, ']');
+    wait_for_page(&mut workspace, 3);
+
+    key(&mut workspace, KeyCode::Esc);
+    wait_for_text(&mut workspace, "Independent replication");
+    assert!(workspace.active_document().is_none());
+    key(&mut workspace, KeyCode::Esc);
+    wait_for_text(&mut workspace, "Agent evaluations / Papers");
+}
+
 #[test]
 fn paper_tabs_reload_notes_edited_during_a_notebook_visit() {
     let fixture = Fixture::new();

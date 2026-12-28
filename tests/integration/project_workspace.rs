@@ -248,7 +248,7 @@ fn project_papers_align_with_saved_papers_at_wide_and_compact_sizes() {
     });
     app.wait("Agent evaluations");
 
-    for (width, height, pane_start) in [(WIDTH, HEIGHT, PROJECT_SIDEBAR_WIDTH as u16), (61, 23, 0)]
+    for (width, height, pane_start) in [(WIDTH, HEIGHT, PROJECT_SIDEBAR_WIDTH as u16), (61, 24, 0)]
     {
         app.terminal.backend_mut().resize(width, height);
         let _ = app
@@ -954,7 +954,7 @@ fn compact_saved_shows_what_distinguishes_long_project_names() {
             "{screen}"
         );
 
-        app.terminal.backend_mut().resize(36, 7);
+        app.terminal.backend_mut().resize(36, 8);
         let tiny = app.screen();
         assert!(tiny.contains(cohort), "{tiny}");
         assert!(tiny.contains("2611.34934v1"), "{tiny}");
@@ -974,7 +974,7 @@ fn tiny_saved_keeps_both_distinct_cohorts_visible_after_direct_add() {
     let mut app = Fixture::new();
     app.wait("Budget Study");
     app.click("Budget Study", 25);
-    app.terminal.backend_mut().resize(36, 7);
+    app.terminal.backend_mut().resize(36, 8);
 
     for cohort in PROJECT_COHORTS {
         app.open_create_and_add(&format!("{LONG_PROJECT_PREFIX} {cohort}"));
@@ -1580,6 +1580,14 @@ fn browse_reopening_the_current_project_edition_preserves_its_project_origin() {
     app.click("Agent evaluations", 0);
     app.wait("Agent evaluations / Papers");
     app.press(KeyCode::Enter);
+    app.wait("9/9");
+
+    app.press(KeyCode::Esc);
+    app.wait("Agent evaluations / Papers");
+    let _ = app
+        .workspace
+        .handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    app.press(KeyCode::Char(']'));
     app.wait("9/9");
 
     let _ = app

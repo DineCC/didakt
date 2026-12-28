@@ -41,10 +41,27 @@ pub(super) struct NotebookSourceOrigin {
     behind: Option<NotebookOrigin>,
 }
 
+// A strip visit temporarily overrides the reader's original citation or list route.
+pub(super) struct TabReturn {
+    panes: PaneOrigin,
+    browse: Option<BrowseOrigin>,
+    notebook: Option<Box<NotebookSourceOrigin>>,
+    saved: Option<library::Origin>,
+    pub(super) note: Option<super::all_notes::SuspendedNote>,
+    covered_return: Option<Box<TabReturn>>,
+}
+
 pub(super) struct BrowseVisit {
     destination: Destination,
     behind: PaneOrigin,
+    closed_reader: Option<ClosedReader>,
     entry: BrowseEntry,
+}
+
+enum ClosedReader {
+    Tab(Box<TabReturn>),
+    Note(Box<NoteOrigin>),
+    Notebook(Box<NotebookSourceOrigin>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -157,6 +174,18 @@ impl Workspace {
         self.reindex_project_papers();
     }
 
+    fn restore_destination(&mut self, panes: PaneOrigin) {
+        self.restore_panes(panes);
+
+        // Closing a citing tab can also remove its suspended notebook.
+        if self.notebook_screen()
+            && let Destination::ProjectNotebook(project) = self.destination
+            && !self.notebook.showing(project)
+        {
+            self.show_project_notebook(project, false);
+        }
+    }
+
     pub(super) fn show_discovery(&mut self) {
         self.show_browse(Destination::Browse, BrowseEntry::Shortcut);
     }
@@ -224,6 +253,7 @@ impl Workspace {
         self.browse = Some(BrowseVisit {
             destination,
             behind,
+            closed_reader: None,
             entry,
         });
         self.destination = destination;
@@ -232,8 +262,22 @@ impl Workspace {
     }
 
     pub(super) fn back_from_browse(&mut self) {
-        if self.browse_can_go_back() {
-            self.dismiss_browse();
+        if !self.browse_can_go_back() {
+            return;
+        }
+
+        let visit = self.browse.take().expect("Browse shortcut is active");
+        self.discovery.close_details();
+        match visit.closed_reader {
+            Some(ClosedReader::Tab(origin)) => self.restore_tab_return(*origin, false),
+            Some(ClosedReader::Note(source)) => {
+                if let Some(note) = source.detached {
+                    self.all_notes.resume_note(note);
+                }
+                self.restore_citing_reader(source.reader, source.panes);
+            }
+            Some(ClosedReader::Notebook(source)) => self.restore_notebook_source(*source),
+            None => self.restore_destination(visit.behind),
         }
     }
 
@@ -243,6 +287,7 @@ impl Workspace {
             .is_some_and(|visit| visit.entry == BrowseEntry::Shortcut)
     }
 
+    // Explicit navigation must not replace the selected document with a Back target.
     pub(super) fn dismiss_browse(&mut self) {
         if let Some(visit) = self.browse.take() {
             self.discovery.close_details();
@@ -319,16 +364,32 @@ impl Workspace {
             return;
         }
 
+        // Resolve the selected reader before choosing which return route to preserve.
+        if let Some(visit) = &self.browse
+            && visit.entry == BrowseEntry::Shortcut
+            && self.browse_interrupted(&paper.id)
+        {
+            self.park_reader_with_panes(visit.behind);
+            self.resume_tab(&paper.id);
+        }
+
+        // Reselecting the strip's reader is the same round trip as clicking its tab.
+        if self.tabs.return_to.is_some()
+            && self.reading_edition(&paper.id)
+            && !self
+                .active_document()
+                .is_some_and(|(_, pdf, _)| pdf.was_replaced())
+        {
+            self.activate_edition(&paper.id);
+            self.focus_pane(Focus::Content);
+            return;
+        }
+
         let results = self.discovery.origin();
         let mut visit = self.browse.take().expect("Browse produced the paper");
         self.discovery.clear_findings();
         self.discovery.preview.get_mut().hide();
         self.destination = visit.destination;
-
-        if visit.entry == BrowseEntry::Shortcut && self.browse_interrupted(&paper.id) {
-            self.park_reader_with_panes(visit.behind);
-            self.resume_tab(&paper.id);
-        }
 
         if self.reading_edition(&paper.id) {
             // Reselecting the current edition updates its route without nesting another reader.
@@ -398,6 +459,104 @@ impl Workspace {
         self.start_reader(paper, origin);
     }
 
+    pub(super) fn close_covered_reader(&mut self) -> bool {
+        if !self.flush_notes_before_leaving() {
+            return false;
+        }
+
+        // Browse owns the return route once its underlying reader is gone.
+        let origin = self
+            .tabs
+            .return_to
+            .take()
+            .map(ClosedReader::Tab)
+            .or_else(|| self.closed_source_return());
+
+        if let Some(visit) = &mut self.browse {
+            visit.closed_reader = origin;
+        }
+        self.park_reader();
+        true
+    }
+
+    fn closed_source_return(&mut self) -> Option<ClosedReader> {
+        // Closing an edition also closes earlier visits to that same PDF.
+        match self.reader_origin.take()? {
+            ReaderOrigin::Note(mut source) => {
+                source.original = None;
+                Some(ClosedReader::Note(source))
+            }
+            origin => {
+                let mut source = origin.into_notebook_source()?;
+                source.original = None;
+                Some(ClosedReader::Notebook(source))
+            }
+        }
+    }
+
+    pub(super) fn capture_tab_return(
+        &mut self,
+        note: Option<super::all_notes::SuspendedNote>,
+    ) -> Box<TabReturn> {
+        let covered_return = self.tabs.return_to.take();
+        let behind = self.park_reader();
+        let browse = self.browse.take().map(|visit| {
+            self.discovery.preview.get_mut().hide();
+            BrowseOrigin {
+                visit,
+                results: self.discovery.origin(),
+                behind,
+                reopened_reader: None,
+            }
+        });
+        let panes = self.pane_origin();
+        let notebook = match self.destination {
+            Destination::ProjectNotebook(project) if self.notebook.showing(project) => {
+                Some(self.suspend_notebook(project))
+            }
+            _ => None,
+        };
+        // The live filter editor owns its draft and cursor while the reader covers it.
+        let saved = (self.destination == Destination::Saved && !self.dashboard.editing_filter())
+            .then(|| self.dashboard.origin());
+
+        Box::new(TabReturn {
+            panes,
+            browse,
+            notebook,
+            saved,
+            note,
+            covered_return,
+        })
+    }
+
+    fn restore_tab_return(&mut self, origin: TabReturn, closing: bool) {
+        let id = self.park_reader();
+        if let Some(note) = origin.note {
+            self.all_notes.resume_note(note);
+        }
+        if let Some(saved) = origin.saved {
+            self.dashboard.restore(saved);
+        }
+        if let Some(notebook) = origin.notebook {
+            self.restore_notebook_source(*notebook);
+        }
+        if let Some(mut browse) = origin.browse {
+            if closing && browse.behind == id {
+                browse.behind = None;
+            }
+            self.restore_browse(browse);
+            if self.reader.is_some() {
+                self.tabs.return_to = origin.covered_return;
+            } else if let Some(visit) = &mut self.browse
+                && let Some(covered) = origin.covered_return
+            {
+                visit.closed_reader = Some(ClosedReader::Tab(covered));
+            }
+        }
+        self.restore_panes(origin.panes);
+    }
+
     pub(super) fn return_from_paper(&mut self) {
         // A Browse shortcut that reselected the same paper shares the live reader.
         let keep_reader = matches!(
@@ -408,10 +567,20 @@ impl Workspace {
             return;
         }
 
+        if let Some(origin) = self.tabs.return_to.take() {
+            self.restore_tab_return(*origin, false);
+            return;
+        }
+
         self.leave_reader(keep_reader);
     }
 
     pub(super) fn leave_reader(&mut self, keep_reader: bool) {
+        if let Some(origin) = self.tabs.return_to.take() {
+            self.restore_tab_return(*origin, true);
+            return;
+        }
+
         let mut origin = self.reader_origin.take();
         let returned = self.tabs.return_note(&mut self.notes).is_some();
         if let Some(ReaderOrigin::Note(note)) = &mut origin {
@@ -433,12 +602,7 @@ impl Workspace {
                 if let Some(original) = origin.original {
                     self.tabs.restore_original(original);
                 }
-                if let Some(id) = origin.reader
-                    && self.resume_tab(&id)
-                {
-                    self.load_reader_chat(false);
-                }
-                self.restore_panes(origin.panes);
+                self.restore_citing_reader(origin.reader, origin.panes);
             }
             Some(ReaderOrigin::Saved(origin)) => {
                 self.dashboard.restore(origin);
@@ -488,6 +652,15 @@ impl Workspace {
             }
             None => self.restore_panes(PaneOrigin::saved_list()),
         }
+    }
+
+    fn restore_citing_reader(&mut self, reader: Option<PaperId>, panes: PaneOrigin) {
+        if let Some(id) = reader
+            && self.resume_tab(&id)
+        {
+            self.load_reader_chat(false);
+        }
+        self.restore_destination(panes);
     }
 
     pub(super) fn show_project_notebook(&mut self, id: ProjectId, remember_origin: bool) {

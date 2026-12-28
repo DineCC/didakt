@@ -7,7 +7,7 @@ use ratatui::{
     layout::{Position, Rect},
     style::Style,
     text::Span,
-    widgets::Paragraph,
+    widgets::{Clear, Paragraph},
 };
 
 use crate::action_picker;
@@ -17,13 +17,14 @@ use crate::paper::PaperId;
 use crate::pdf::PdfDocument;
 use crate::theme;
 
-use super::navigation::PaneOrigin;
+use super::navigation::{PaneOrigin, TabReturn};
 use super::notes::SuspendedDraft;
 use super::{Destination, Focus, LoadMode, Notes, ReaderOrigin, Workspace, reader::Reader};
 
 #[derive(Default)]
 pub(super) struct Tabs {
     order: Vec<Tab>,
+    pub(super) return_to: Option<Box<TabReturn>>,
     parked: HashMap<PaperId, Parked>,
     // The active reader may be editing a draft suspended in another tab.
     draft_owner: Option<SuspendedDraft>,
@@ -58,6 +59,7 @@ pub(super) struct Parked {
     citations: super::reader_citations::Panel,
     reset_input_mode: bool,
     origin: Option<ReaderOrigin>,
+    return_to: Option<Box<TabReturn>>,
     destination: Destination,
     focus: Focus,
     zoom: Option<Focus>,
@@ -68,6 +70,7 @@ impl Parked {
         self.draft_owner
             .as_ref()
             .filter(|draft| draft.matches(id))
+            .or_else(|| self.return_to.as_ref()?.note.as_ref()?.draft_for(id))
             .or_else(|| self.origin.as_ref()?.suspended_draft(id))
     }
 }
@@ -224,6 +227,7 @@ impl Workspace {
             citations: std::mem::take(&mut self.citations),
             reset_input_mode: false,
             origin: self.reader_origin.take(),
+            return_to: self.tabs.return_to.take(),
             destination: panes.destination,
             focus: match panes.focus {
                 Focus::Navigation => panes.last_work_pane,
@@ -262,6 +266,7 @@ impl Workspace {
             .open_highlights(self.library_directory.as_deref(), id);
         self.reader = Some(tab.reader);
         self.reader_origin = tab.origin;
+        self.tabs.return_to = tab.return_to;
         self.notes = tab.notes;
         self.citations = tab.citations;
         self.tabs.draft_owner = self
@@ -301,6 +306,7 @@ impl Workspace {
 
         if reuse {
             self.resume_tab(id);
+            self.tabs.return_to = None;
             self.load_reader_chat(true);
             self.focus_pane(Focus::Content);
         } else {
@@ -342,6 +348,14 @@ impl Workspace {
     }
 
     fn active_tab(&self) -> Option<usize> {
+        if self.browse.is_some() {
+            return None;
+        }
+
+        self.loaded_tab()
+    }
+
+    fn loaded_tab(&self) -> Option<usize> {
         let reader = self.reader.as_ref()?;
         self.tabs
             .order
@@ -353,7 +367,12 @@ impl Workspace {
         let Some(index) = self.tabs.order.iter().position(|tab| &tab.id == id) else {
             return false;
         };
-        self.switch_tab(index);
+        if self.reader.is_none() {
+            // Returning from a citation note must keep the reader's own Back route.
+            self.resume_parked_reader(id);
+        } else {
+            self.switch_tab(index);
+        }
         true
     }
 
@@ -361,17 +380,50 @@ impl Workspace {
         let Some(id) = self.tabs.order.get(index).map(|tab| tab.id.clone()) else {
             return;
         };
-        if !self.tabs.contains_parked(&id) || !self.flush_notes_before_leaving() {
+        let covered = self.browse.is_some() && self.loaded_tab() == Some(index);
+        if !covered && !self.tabs.contains_parked(&id) {
             return;
         }
 
-        self.park_reader();
-        let tab = &self.tabs.parked[&id];
+        let note = if self.notes_screen() && self.all_notes.editing() {
+            let Some(note) = self.all_notes.suspend_note() else {
+                return;
+            };
+            Some(note)
+        } else {
+            None
+        };
+        if !self.flush_notes_before_leaving() {
+            if let Some(note) = note {
+                self.all_notes.resume_note(note);
+            }
+            return;
+        }
+
+        let return_to = if self.reader.is_none() || self.browse.is_some() {
+            Some(self.capture_tab_return(note))
+        } else {
+            let origin = self.tabs.return_to.take();
+            self.park_reader();
+            origin
+        };
+
+        if let Some(tab) = self.tabs.parked.get_mut(&id) {
+            tab.return_to = return_to;
+        }
+        self.resume_parked_reader(&id);
+    }
+
+    fn resume_parked_reader(&mut self, id: &PaperId) {
+        let Some(tab) = self.tabs.parked.get(id) else {
+            return;
+        };
+
         self.destination = tab.destination;
         self.zoom = tab.zoom;
         let focus = tab.focus;
 
-        self.resume_tab(&id);
+        self.resume_tab(id);
         self.focus.set(focus);
         self.last_work_pane = focus;
         self.load_reader_chat(false);
@@ -379,7 +431,7 @@ impl Workspace {
 
     pub(super) fn tab_command(&mut self, command: char) {
         let count = self.tabs.order.len();
-        if count == 0 || self.browse.is_some() || self.notebook_screen() {
+        if count == 0 {
             return;
         }
 
@@ -414,17 +466,19 @@ impl Workspace {
     }
 
     fn close_tab_group(&mut self, keep_pinned: bool) {
-        let Some(active) = self.active_tab() else {
-            return;
-        };
-
+        let active = self.active_tab();
         let keep = if keep_pinned {
             self.tabs.order.partition_point(|tab| tab.pinned)
         } else {
             0
         };
 
-        if keep == 0 {
+        if active.is_none() {
+            if self.loaded_tab().is_some_and(|index| index >= keep) && !self.close_covered_reader()
+            {
+                return;
+            }
+        } else if keep == 0 {
             if !self.flush_notes_before_leaving() {
                 return;
             }
@@ -432,7 +486,7 @@ impl Workspace {
             // Browse can restore a parked reader on return. None should survive here.
             self.tabs.parked.clear();
             self.leave_reader(false);
-        } else if active >= keep {
+        } else if active.is_some_and(|index| index >= keep) {
             // The nearest surviving pin owns the next reader. Switching can fail to save.
             self.switch_tab(keep - 1);
             if self.active_tab() != Some(keep - 1) {
@@ -453,7 +507,11 @@ impl Workspace {
         }
 
         let id = self.tabs.order[index].id.clone();
-        if self.active_tab() == Some(index) {
+        if self.browse.is_some() && self.loaded_tab() == Some(index) {
+            if !self.close_covered_reader() {
+                return;
+            }
+        } else if self.active_tab() == Some(index) {
             if self.tabs.order.len() == 1 {
                 if !self.flush_notes_before_leaving() {
                     return;
@@ -497,6 +555,7 @@ enum MenuPlacement {
 const MIN_TAB_WIDTH: u16 = 12;
 const MAX_TAB_WIDTH: u16 = 24;
 const NEW_TAB_WIDTH: u16 = 3;
+const OPEN_PAPER: &str = " + Find papers ";
 const NEW_TAB_GAP: u16 = 1;
 const PIN: &str = "📌";
 const CLOSE_OFFSET: u16 = 2;
@@ -522,6 +581,16 @@ struct TabStrip {
 }
 
 fn tab_strip(area: Rect, order: &[Tab], active: usize) -> TabStrip {
+    if order.is_empty() {
+        return TabStrip {
+            tabs: Vec::new(),
+            new_tab: Rect {
+                width: area.width.min(OPEN_PAPER.len() as u16),
+                ..area
+            },
+        };
+    }
+
     // Keep room for at least one title cell beside the button.
     let show_button = area.width >= TAB_PADDING + 1 + NEW_TAB_GAP + NEW_TAB_WIDTH;
     let available = if show_button {
@@ -609,9 +678,8 @@ fn insertion_gap(
 impl Workspace {
     pub(super) fn draw_tabs(&self, frame: &mut Frame, area: Rect) {
         self.tabs.hovered.set(None);
-        let Some(active) = self.active_tab() else {
-            return;
-        };
+        let selected = self.active_tab();
+        let active = selected.unwrap_or_default();
         if area.is_empty() {
             return;
         }
@@ -621,7 +689,7 @@ impl Workspace {
 
         let strip = tab_strip(area, order, active);
         for (index, rect, label) in strip.tabs {
-            let (fill, title) = if index == active {
+            let (fill, title) = if Some(index) == selected {
                 (theme::ACCENT, Style::new().fg(theme::CANVAS).bold())
             } else {
                 (theme::SELECTION, Style::new().fg(theme::TEXT))
@@ -635,18 +703,11 @@ impl Workspace {
 
             let available = rect.width.saturating_sub(TAB_PADDING);
             let text = super::text::truncate(&label, usize::from(available));
+            frame.render_widget(Clear, rect);
             frame.render_widget(
                 Paragraph::new(format!(" {text}")).style(title.bg(fill)),
                 rect,
             );
-
-            // The reader border runs through the center of its first cell.
-            if rect.x == area.x {
-                frame.buffer_mut()[(rect.x, rect.y)]
-                    .set_symbol("▐")
-                    .set_fg(fill)
-                    .set_bg(theme::CANVAS);
-            }
 
             if order[index].pinned {
                 // The two-cell pin occupies the close button and its trailing space.
@@ -670,11 +731,17 @@ impl Workspace {
 
         if !strip.new_tab.is_empty() {
             let style = Style::new().fg(theme::ACCENT).bg(theme::SELECTION).bold();
-            frame.render_widget(Paragraph::new(" + ").style(style), strip.new_tab);
+            let label = if order.is_empty() { OPEN_PAPER } else { " + " };
+            frame.render_widget(Paragraph::new(label).style(style), strip.new_tab);
             if drag.is_none() && !self.overlay_open() {
                 self.hover.borrow().paint(frame, strip.new_tab);
             }
         }
+
+        // The pane border crosses the center of the first cell, even with no tabs.
+        let edge = &mut frame.buffer_mut()[(area.x, area.y)];
+        let fill = edge.bg;
+        edge.set_symbol("▐").set_fg(fill).set_bg(theme::CANVAS);
 
         if let Some(press) = drag
             && let Some(point) = press.drag
@@ -692,7 +759,7 @@ impl Workspace {
             return false;
         };
 
-        if screen != press.screen || self.overlay_open() || self.browse.is_some() {
+        if screen != press.screen || self.overlay_open() {
             return false;
         }
 
@@ -720,9 +787,7 @@ impl Workspace {
             return;
         }
 
-        let Some(active) = self.active_tab() else {
-            return;
-        };
+        let active = self.active_tab().unwrap_or_default();
         let area = self.workspace_layout(press.screen).tabs;
         let Some((gap, _)) = insertion_gap(area, &self.tabs.order, active, point, press.index)
         else {
@@ -759,12 +824,10 @@ impl Workspace {
             return false;
         }
 
-        if mouse.row != screen.y || self.browse.is_some() || self.overlay_open() {
+        if mouse.row != screen.y || self.overlay_open() {
             return false;
         }
-        let Some(active) = self.active_tab() else {
-            return false;
-        };
+        let active = self.active_tab().unwrap_or_default();
         let area = self.workspace_layout(screen).tabs;
         if !area.contains(point) {
             return false;
