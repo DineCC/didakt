@@ -310,6 +310,10 @@ impl Workspace {
         self.graphics.borrow().visible_page_for(reader.position)
     }
 
+    pub fn tmux_scroll_pending(&self) -> bool {
+        self.graphics.borrow().tmux_scroll_pending()
+    }
+
     pub fn pdf_graphics_pending(&self) -> bool {
         self.reader.as_ref().is_some_and(|reader| {
             reader.pages.borrow().pending()
@@ -335,7 +339,9 @@ impl Workspace {
     }
 
     pub fn recover_pdf_uploads(&mut self, writer: &mut impl Write) -> io::Result<bool> {
-        self.graphics.get_mut().recover_uploads(writer)
+        let pages = self.graphics.get_mut().recover_uploads(writer)?;
+        let strip = self.dashboard.thumbnails.get_mut().recover_upload(writer)?;
+        Ok(pages || strip)
     }
 
     /// Record the reading position after the terminal publishes the frame.
@@ -1016,7 +1022,14 @@ impl Workspace {
 
     fn handle_content_key(&mut self, key: KeyCode) {
         if let Some(reader) = &mut self.reader {
-            match reader.handle_key(key, self.graphics.get_mut()) {
+            let graphics = self.graphics.get_mut();
+            let previous = reader.position;
+            let action = reader.handle_key(key, graphics);
+            if matches!(key, KeyCode::Up | KeyCode::Down) && graphics.tmux_scroll_pending() {
+                graphics.animate_wheel(previous, reader.position);
+            }
+
+            match action {
                 Some(reader::Action::ToggleBookmark) => self.toggle_reader_bookmark(),
                 Some(reader::Action::RetryGraphics) => {
                     self.graphics.get_mut().retry();
