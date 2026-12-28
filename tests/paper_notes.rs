@@ -3948,6 +3948,30 @@ fn note_shortcut_creates_a_note_on_a_blank_saved_or_queued_edition() {
 }
 
 #[test]
+fn saved_queue_and_all_notes_count_the_same_visible_words_after_citing_a_page() {
+    let markdown = concat!(
+        "**Sky** brightens. [Compare](didakt://arxiv/astro-ph%2F0601001/v2?p=2)\n\n",
+        "[Field log][ref]\n\n",
+        "[ref]: https://example.org/notes\n",
+    );
+
+    for queue in [false, true] {
+        let profile = Profile::new();
+        let mut workspace = paper_lists_with_notes(&profile, queue);
+
+        press(&mut workspace, KeyCode::Char('n'));
+        assert!(workspace.handle_paste(markdown.into()));
+        press(&mut workspace, KeyCode::Esc);
+        wait_for_text(&mut workspace, "Notes  5 words");
+        assert!(screen(&workspace).contains("Notes  2 words"));
+
+        open_all_notes(&mut workspace);
+        wait_for_text(&mut workspace, "Paper  5 words");
+        assert!(screen(&workspace).contains("2 notes  7 words"));
+    }
+}
+
+#[test]
 fn saved_note_shortcut_switches_drafts_safely_after_sidebar_filter_navigation() {
     let profile = Profile::new();
     let library = Library::new(profile.library_dir());
@@ -4464,6 +4488,39 @@ fn all_notes_renders_short_page_links_and_opens_the_clicked_page() {
 }
 
 #[test]
+fn clicking_a_page_from_all_notes_returns_to_the_editor_at_the_same_caret() {
+    let profile = Profile::new();
+    let paper = save_citation_paper(&profile, 1);
+    let path = profile.notes_path(1);
+    let original = "Cloud cover\n[Chart](didakt://arxiv/astro-ph%2F0601001/v1?p=2)";
+    fs::write(&path, original).unwrap();
+
+    let mut workspace = profile.workspace();
+    open_all_notes(&mut workspace);
+    wait_for_text(&mut workspace, "Cloud cover");
+    press(&mut workspace, KeyCode::Char('e'));
+    type_text(&mut workspace, "Compare ");
+
+    click_label(&mut workspace, "p. 2");
+    wait_for_document(&mut workspace, &paper.id);
+    assert_eq!(workspace.active_document().unwrap().2.page, 2);
+    press(&mut workspace, KeyCode::Esc);
+    wait_for_text(&mut workspace, "Compare Cloud cover");
+
+    assert!(workspace.handle_paste("tonight. ".into()));
+    assert!(screen(&workspace).contains("Compare tonight. Cloud cover"));
+
+    press_control(&mut workspace, 'u');
+    assert!(screen(&workspace).contains("Compare Cloud cover"));
+    press_control(&mut workspace, 'u');
+    assert!(workspace.flush_notes_before_leaving());
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("Compare{original}")
+    );
+}
+
+#[test]
 fn detached_note_links_carry_the_caret_and_undo_history_into_the_reader() {
     let profile = Profile::new();
     let paper = profile.paper(1);
@@ -4954,6 +5011,48 @@ fn export_all_notes_uses_selected_entry_then_its_live_editor() {
     let draft = profile.0.path().join("draft.md");
     enter_export_path(&mut workspace, &draft);
     assert_eq!(fs::read_to_string(draft).unwrap(), "Ψ Second edition");
+}
+
+#[test]
+fn a_citation_before_a_capture_exports_without_the_private_transfer_marker() {
+    let profile = Profile::new();
+    let project = profile.create_notebook_project();
+    let path = profile.notebook_path(project);
+    let marker = "<!-- didakt-transfer:12345678-1234-1234-1234-123456789abc -->";
+    let excerpt = "## Paper note\n\n> Earlier observation.\n";
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, format!("{marker}\n\n{excerpt}")).unwrap();
+
+    let mut workspace = profile.workspace();
+    open_notebook(&mut workspace);
+    wait_for_text(&mut workspace, "Earlier observation");
+    press(&mut workspace, KeyCode::Char('e'));
+    let citation = "[Sample, p. 9](didakt://arxiv/2612.90001/v1?p=9)";
+    assert!(workspace.handle_paste(citation.into()));
+    press(&mut workspace, KeyCode::Esc);
+    wait_for_text(&mut workspace, "e  Edit");
+
+    let preview = screen(&workspace);
+    assert!(preview.contains("Sample, p. 9"));
+    assert!(!preview.contains("didakt-transfer"));
+
+    prefix(&mut workspace, 'e');
+    let copy = profile.0.path().join("review.md");
+    enter_export_path(&mut workspace, &copy);
+    assert_eq!(
+        fs::read_to_string(copy).unwrap(),
+        format!("{citation}\n\n{excerpt}")
+    );
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("{citation}{marker}\n\n{excerpt}")
+    );
+
+    drop(workspace);
+    let mut reopened = profile.workspace();
+    open_all_notes(&mut reopened);
+    wait_for_text(&mut reopened, "Sample, p. 9");
+    assert!(!screen(&reopened).contains("didakt-transfer"));
 }
 
 #[test]
