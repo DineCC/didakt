@@ -120,7 +120,7 @@ fn theme_choice<'de, D: serde::Deserializer<'de>>(input: D) -> Result<ThemeName,
 // "both" meant All in the picker, but records two explicit switches in Settings.
 fn screen_choice<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Sources, D::Error> {
     Ok(match Sources::deserialize(input)? {
-        Sources::ArxivOpenAlex => Sources::All,
+        Sources::ARXIV_OPEN_ALEX => Sources::ALL,
         choice => choice,
     })
 }
@@ -183,6 +183,7 @@ pub(super) struct SettingsDialog {
     show_sources: bool,
     detail: Provider,
     general_scroll: RefCell<ListScroll>,
+    sources_scroll: RefCell<ListScroll>,
     details_scroll: RefCell<ListScroll>,
     error: Option<&'static str>,
 }
@@ -198,7 +199,6 @@ struct SettingsLayout {
     sidebar: [Rect; 3],
     divider: Rect,
     content: Rect,
-    options: [Rect; 4],
     hints: Rect,
     cancel: Rect,
     apply: Rect,
@@ -265,8 +265,6 @@ impl SettingsLayout {
             ([general, providers, keys], divider, content)
         };
 
-        let options = providers::options(with_marker_space(content, dialog));
-
         let [hints, footer] =
             Layout::vertical([Constraint::Length(u16::from(separate)), Constraint::Min(0)])
                 .areas(actions);
@@ -287,7 +285,6 @@ impl SettingsLayout {
             sidebar,
             divider,
             content,
-            options,
             hints: shortcuts,
             cancel,
             apply,
@@ -349,6 +346,7 @@ impl SettingsDialog {
             show_sources: false,
             detail: Provider::OpenAlex,
             general_scroll: RefCell::default(),
+            sources_scroll: RefCell::default(),
             details_scroll: RefCell::default(),
             error: None,
         }
@@ -376,7 +374,7 @@ impl SettingsDialog {
 
         match event {
             Event::Key(key) if key.modifiers == KeyModifiers::SHIFT && key.code == KeyCode::Tab => {
-                self.move_focus(KeyCode::BackTab, screen);
+                self.move_focus(KeyCode::BackTab);
             }
             Event::Key(key) if key.modifiers.is_empty() || key.code == KeyCode::BackTab => {
                 match key.code {
@@ -388,7 +386,7 @@ impl SettingsDialog {
                             return self.activate();
                         }
                     }
-                    code => self.move_focus(code, screen),
+                    code => self.move_focus(code),
                 }
             }
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
@@ -400,6 +398,12 @@ impl SettingsDialog {
     }
 
     fn scroll_details(&mut self, event: &Event) -> bool {
+        if let Event::Mouse(mouse) = event {
+            let sources = self.sources_scroll.get_mut();
+            if sources.wheel(*mouse) || sources.mouse(*mouse).is_some() {
+                return true;
+            }
+        }
         let scroll = self.details_scroll.get_mut();
         match event {
             Event::Key(key) if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) => {
@@ -413,6 +417,9 @@ impl SettingsDialog {
 
     fn select(&mut self, control: Control) {
         self.focus = control;
+        if matches!(control, Control::Source(_)) {
+            self.sources_scroll.get_mut().reveal_selection();
+        }
         if matches!(control, Control::General | Control::Row(_)) {
             self.general_scroll.get_mut().reveal_selection();
         }
@@ -431,20 +438,21 @@ impl SettingsDialog {
         }
     }
 
-    fn move_focus(&mut self, key: KeyCode, screen: Rect) {
+    fn move_focus(&mut self, key: KeyCode) {
         use Control::*;
-        use Provider::*;
-
-        let side_by_side = || {
-            let [first, second, ..] = SettingsLayout::new(screen).options;
-            first.y == second.y
+        let adjacent = |provider, forward| {
+            let index = providers::index(provider);
+            if forward {
+                providers::ORDER
+                    .get(index + 1)
+                    .copied()
+                    .map_or(ReadableOnly, Source)
+            } else if index > 0 {
+                Source(providers::ORDER[index - 1])
+            } else {
+                Sources
+            }
         };
-
-        let single_row = || {
-            let [_, second, third, _] = SettingsLayout::new(screen).options;
-            second.y == third.y
-        };
-
         let page = if self.show_sources { Sources } else { General };
 
         if let Row(row) = self.focus
@@ -458,14 +466,15 @@ impl SettingsDialog {
         }
 
         let target = match key {
+            KeyCode::Home if matches!(self.focus, Source(_)) => Source(providers::ORDER[0]),
+            KeyCode::End if matches!(self.focus, Source(_)) => {
+                Source(*providers::ORDER.last().unwrap())
+            }
             KeyCode::Tab => match self.focus {
                 Row(row) => row.next(),
                 General => Row(Preference::InputMode),
-                Sources => Source(OpenAlex),
-                Source(OpenAlex) => Source(Arxiv),
-                Source(Arxiv) => Source(EuropePmc),
-                Source(EuropePmc) => Source(Doaj),
-                Source(Doaj) => ReadableOnly,
+                Sources => Source(providers::ORDER[0]),
+                Source(provider) => adjacent(provider, true),
                 Cancel => Apply,
                 Apply => page,
                 _ => Cancel,
@@ -475,21 +484,15 @@ impl SettingsDialog {
                 Cancel if self.show_sources => ReadableOnly,
                 Cancel => Row(Preference::Theme),
                 Row(row) => row.previous(),
-                Source(Arxiv) => Source(OpenAlex),
-                ReadableOnly => Source(Doaj),
-                Source(Doaj) => Source(EuropePmc),
-                Source(EuropePmc) => Source(Arxiv),
-                Source(OpenAlex) => Sources,
+                ReadableOnly => Source(*providers::ORDER.last().unwrap()),
+                Source(provider) => adjacent(provider, false),
                 _ => Apply,
             },
             KeyCode::Down | KeyCode::Char('j') => match self.focus {
                 Row(row) => row.next(),
                 General => Sources,
                 Sources => Keybindings,
-                Source(OpenAlex) => Source(Arxiv),
-                Source(Arxiv) => Source(EuropePmc),
-                Source(EuropePmc) => Source(Doaj),
-                Source(Doaj) => ReadableOnly,
+                Source(provider) => adjacent(provider, true),
                 Cancel | Apply => page,
                 _ => Cancel,
             },
@@ -497,17 +500,12 @@ impl SettingsDialog {
                 Row(row) => row.previous(),
                 General => Apply,
                 Sources => General,
-                Keybindings | Source(OpenAlex) => Sources,
-                Source(Arxiv) => Source(OpenAlex),
-                ReadableOnly => Source(Doaj),
-                Source(Doaj) => Source(EuropePmc),
-                Source(EuropePmc) => Source(Arxiv),
+                Keybindings => Sources,
+                ReadableOnly => Source(*providers::ORDER.last().unwrap()),
+                Source(provider) => adjacent(provider, false),
                 Cancel | Apply => page,
             },
             KeyCode::Left | KeyCode::Char('h') => match self.focus {
-                Source(EuropePmc) if single_row() => Source(Arxiv),
-                Source(Doaj) if side_by_side() => Source(EuropePmc),
-                Source(Arxiv) if side_by_side() => Source(OpenAlex),
                 Source(_) | ReadableOnly => Sources,
                 Apply => Cancel,
                 _ => return,
@@ -515,9 +513,6 @@ impl SettingsDialog {
             KeyCode::Right | KeyCode::Char('l') => match self.focus {
                 General => Row(Preference::InputMode),
                 Sources => Source(self.detail),
-                Source(Arxiv) if single_row() => Source(EuropePmc),
-                Source(EuropePmc) if side_by_side() => Source(Doaj),
-                Source(OpenAlex) if side_by_side() => Source(Arxiv),
                 Cancel => Apply,
                 _ => return,
             },
@@ -529,7 +524,6 @@ impl SettingsDialog {
     fn handle_click(&mut self, screen: Rect, point: Position) -> Option<SettingsAction> {
         let layout = SettingsLayout::new(screen);
         let [general, sources, keys] = layout.sidebar;
-        let [first, _, third, fourth] = layout.options;
 
         if general.contains(point) {
             self.select(Control::General);
@@ -548,16 +542,13 @@ impl SettingsDialog {
         } else if providers::pdf_row(&layout).contains(point) {
             self.select(Control::ReadableOnly);
             return self.activate();
-        } else if layout.options.iter().any(|area| area.contains(point)) {
-            let provider = if fourth.contains(point) {
-                Provider::Doaj
-            } else if first.contains(point) {
-                Provider::OpenAlex
-            } else if third.contains(point) {
-                Provider::EuropePmc
-            } else {
-                Provider::Arxiv
-            };
+        } else if let Some(index) = self
+            .provider_rows(&layout)
+            .options
+            .iter()
+            .position(|area| area.contains(point))
+        {
+            let provider = providers::ORDER[index];
             self.select(Control::Source(provider));
             return self.activate();
         }
@@ -570,10 +561,9 @@ impl SettingsDialog {
             Control::Sources => layout.sidebar[1],
             Control::Keybindings => layout.sidebar[2],
             Control::ReadableOnly => providers::pdf_row(layout),
-            Control::Source(Provider::OpenAlex) => layout.options[0],
-            Control::Source(Provider::Arxiv) => layout.options[1],
-            Control::Source(Provider::EuropePmc) => layout.options[2],
-            Control::Source(Provider::Doaj) => layout.options[3],
+            Control::Source(provider) => {
+                self.provider_rows(layout).options[providers::index(provider)]
+            }
             Control::Cancel => layout.cancel,
             Control::Apply => layout.apply,
             Control::Row(_) => layout.content,
@@ -615,7 +605,7 @@ impl SettingsDialog {
 
         hover.paint_all(frame, layout.sidebar);
         if self.show_sources {
-            hover.paint_all(frame, layout.options);
+            hover.paint_all(frame, self.provider_rows(&layout).options);
             hover.paint_all(frame, [providers::pdf_row(&layout)]);
         } else {
             self.hover_general(frame, hover, layout.content);
@@ -747,7 +737,7 @@ impl SettingsDialog {
     // Without colors a terminal can reset reverse video before drawing the label.
     fn draw_focus_marker(&self, frame: &mut Frame, layout: &SettingsLayout) {
         match self.focus {
-            Control::Cancel | Control::Apply | Control::Row(_) => return,
+            Control::Cancel | Control::Apply => return,
             // The vertical menu already marks the focused item.
             Control::General | Control::Sources | Control::Keybindings
                 if !layout.divider.is_empty() =>
@@ -846,6 +836,7 @@ impl Workspace {
         }
 
         if let Some(loads) = &self.pdf_loads {
+            loads.cache().repositories.configure(settings.sources);
             loads
                 .cache()
                 .europe
@@ -916,30 +907,27 @@ mod tests {
 
     #[test]
     fn doaj_keyboard_focus_returns_to_adjacent_sources_on_short_screens() {
-        use Control::{ReadableOnly, Source};
-        use KeyCode::{BackTab, Down, Left, Right, Up};
+        use Control::Source;
+        use KeyCode::{BackTab, Down, Up};
         use Provider::{Arxiv, Doaj, EuropePmc};
 
-        let screen = Rect::new(0, 0, 90, 6);
         let mut dialog = SettingsDialog::new(Default::default());
         dialog.select(Control::Sources);
         dialog.select(Source(Arxiv));
+        let hal = Provider::Repository(crate::discovery::Repository::Hal);
         for (key, expected) in [
-            (Right, Source(EuropePmc)),
-            (Right, Source(Doaj)),
-            (Down, ReadableOnly),
-            (BackTab, Source(Doaj)),
-            (BackTab, Source(EuropePmc)),
-            (Down, Source(Doaj)),
-            (Down, ReadableOnly),
-            (Up, Source(Doaj)),
-            (Up, Source(EuropePmc)),
-            (Right, Source(Doaj)),
-            (Left, Source(EuropePmc)),
-            (Left, Source(Arxiv)),
+            (Down, EuropePmc),
+            (Down, Doaj),
+            (Down, hal),
+            (BackTab, Doaj),
+            (Up, EuropePmc),
+            (Up, Arxiv),
         ] {
-            dialog.move_focus(key, screen);
-            assert!(dialog.focus == expected, "unexpected focus after {key:?}");
+            dialog.move_focus(key);
+            assert!(
+                dialog.focus == Source(expected),
+                "unexpected focus after {key:?}"
+            );
         }
     }
 
@@ -982,8 +970,8 @@ mod tests {
         assert!(!settings.include_without_pdf);
 
         let mut dialog = SettingsDialog::new(EditorSettings {
-            browse_provider: Sources::Arxiv,
-            inbox_provider: Sources::OpenAlex,
+            browse_provider: Sources::ARXIV,
+            inbox_provider: Sources::OPEN_ALEX,
             ..settings
         });
         dialog.select(Control::ReadableOnly);
@@ -991,19 +979,26 @@ mod tests {
         let saved = serde_json::to_vec(&dialog.draft).unwrap();
         let restored: EditorSettings = serde_json::from_slice(&saved).unwrap();
         assert!(restored.include_without_pdf);
-        assert_eq!(restored.browse_sources(), Sources::Arxiv);
-        assert_eq!(restored.inbox_sources(), Sources::OpenAlex);
+        assert_eq!(restored.browse_sources(), Sources::ARXIV);
+        assert_eq!(restored.inbox_sources(), Sources::OPEN_ALEX);
     }
 
     #[test]
     fn contextual_provider_choices_intersect_settings_independently() {
-        use Sources::{All, Arxiv, OpenAlex, Unavailable};
-
-        let choices = [All, Arxiv, OpenAlex];
+        let choices = [Sources::ALL, Sources::ARXIV, Sources::OPEN_ALEX];
         let cases = [
-            (All, [All, Arxiv, OpenAlex]),
-            (Arxiv, [Arxiv, Arxiv, Unavailable]),
-            (OpenAlex, [OpenAlex, Unavailable, OpenAlex]),
+            (
+                Sources::ALL,
+                [Sources::ALL, Sources::ARXIV, Sources::OPEN_ALEX],
+            ),
+            (
+                Sources::ARXIV,
+                [Sources::ARXIV, Sources::ARXIV, Sources::UNAVAILABLE],
+            ),
+            (
+                Sources::OPEN_ALEX,
+                [Sources::OPEN_ALEX, Sources::UNAVAILABLE, Sources::OPEN_ALEX],
+            ),
         ];
 
         for (sources, expected) in cases {

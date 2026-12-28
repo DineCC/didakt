@@ -392,7 +392,7 @@ fn draw_tree(
         body = remaining;
     }
 
-    if tree.sources == crate::discovery::Sources::Unavailable {
+    if tree.sources == crate::discovery::Sources::UNAVAILABLE {
         // The papers pane already shows the reason in a split layout.
         if hits.subject_split.is_none() {
             draw_empty_state(frame, body, "Provider disabled in Settings");
@@ -1209,7 +1209,7 @@ fn draw_results(
 
     match &discovery.results {
         Results::Idle => {
-            if discovery.tree.sources == crate::discovery::Sources::Unavailable {
+            if discovery.tree.sources == crate::discovery::Sources::UNAVAILABLE {
                 draw_empty_state(frame, body, "Provider disabled in Settings");
             } else if discovery.eligible_route().is_none() {
                 draw_empty_state(frame, body, "Subject unavailable with enabled sources");
@@ -2734,7 +2734,7 @@ mod tests {
         browse.tree.toggle_favorite(row);
         browse.choose_subject(row.index, original, Pane::Papers);
 
-        browse.set_sources(Sources::OpenAlex);
+        browse.set_sources(Sources::OPEN_ALEX);
         browse.tree.toggle_favorite(row);
         browse.tree.set_filter(String::new());
         browse.tree.show_list(CategoryList::Favorites);
@@ -2743,7 +2743,7 @@ mod tests {
         assert_eq!(enabled.len(), 1);
         assert!(is_current_subject(&browse, enabled[0]));
 
-        browse.set_sources(Sources::All);
+        browse.set_sources(Sources::ALL);
         let restored = browse.tree.visible("");
         assert_eq!(restored.len(), 2);
         let active: Vec<_> = restored

@@ -115,6 +115,8 @@ pub(super) struct Work {
     pub(super) doaj: Option<super::doaj::Article>,
     #[serde(skip)]
     pub(super) article: Option<super::europe::Article>,
+    #[serde(skip)]
+    pub(super) deposit: Option<Box<super::repository::Deposit>>,
     id: String,
     title: Option<String>,
     language: Option<String>,
@@ -176,6 +178,17 @@ impl Work {
         }
     }
 
+    pub(super) fn from_deposit(deposit: super::repository::Deposit) -> Self {
+        Self {
+            publication_date: deposit
+                .paper
+                .published_at
+                .map(|posted| posted.date().to_string()),
+            deposit: Some(Box::new(deposit)),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn from_article(article: super::europe::Article) -> Self {
         Self {
             publication_date: Some(article.date().to_owned()),
@@ -192,6 +205,10 @@ impl Work {
     }
 
     pub(super) fn key(&self) -> Option<&str> {
+        if let Some(deposit) = &self.deposit {
+            return Some(deposit.paper.id.work_id());
+        }
+
         if let Some(article) = &self.article {
             return self.publication_date().map(|_| article.key());
         }
@@ -216,6 +233,11 @@ impl Work {
         if let Some(article) = &self.doaj {
             return article.copies.clone();
         }
+
+        if let Some(deposit) = &self.deposit {
+            return deposit.file.iter().cloned().collect();
+        }
+
         let mut urls = Vec::new();
         if self.language.as_deref() != Some(ENGLISH)
             || self.has_content.as_ref().and_then(|content| content.pdf) != Some(true)
@@ -249,6 +271,10 @@ impl Work {
     }
 
     pub(super) fn external_only(&self) -> bool {
+        if let Some(deposit) = &self.deposit {
+            return deposit.file.is_none();
+        }
+
         if let Some(article) = &self.article {
             return article.external_only();
         }
@@ -269,6 +295,7 @@ impl Work {
             return None;
         }
         if self.article.is_none()
+            && self.deposit.is_none()
             && (self.language.as_deref() != Some(ENGLISH) || self.title.as_ref()?.trim().is_empty())
         {
             return None;
@@ -281,6 +308,10 @@ impl Work {
     }
 
     fn details(&self, id: PaperId, url: String) -> Paper {
+        if let Some(deposit) = &self.deposit {
+            return deposit.details(id, url);
+        }
+
         if let Some(article) = &self.article {
             return article.paper(id, url, self.publication_date());
         }

@@ -174,7 +174,7 @@ pub(in crate::workspace) struct InboxView {
     today: Date,
     pub(in crate::workspace) latest_day: Option<(Date, usize)>,
     pub(super) checking: BTreeSet<String>,
-    pub(super) quota_paused: bool,
+    pub(super) paused_sources: crate::discovery::Sources,
     pub(super) deferred: BTreeSet<String>,
     rows_revision: u64,
     expanded: BTreeMap<Date, usize>,
@@ -213,7 +213,7 @@ impl Default for InboxView {
             today: OffsetDateTime::now_utc().date(),
             latest_day: None,
             checking: BTreeSet::new(),
-            quota_paused: false,
+            paused_sources: crate::discovery::Sources::UNAVAILABLE,
             deferred: BTreeSet::new(),
             rows_revision: 0,
             expanded: BTreeMap::new(),
@@ -270,7 +270,7 @@ impl InboxView {
     }
 
     pub(super) fn quota_blocks(&self, subject: &str) -> bool {
-        self.quota_paused && crate::discovery::Sources::OpenAlex.tracks(subject)
+        self.paused_sources.tracks(subject)
     }
 
     fn can_fetch(&self, subject: &str) -> bool {
@@ -937,7 +937,7 @@ impl InboxView {
             return;
         }
 
-        let can_refresh = state.sources != crate::discovery::Sources::Unavailable;
+        let can_refresh = state.sources != crate::discovery::Sources::UNAVAILABLE;
         let content = self.draw_header(frame, area, status, &controls, can_refresh, &mut hits);
 
         // Keep a paper and its neighboring row visible while scrolling tiny feeds.
@@ -1032,7 +1032,7 @@ impl InboxView {
         if !self.rows.is_empty() {
             return None;
         }
-        if state.sources == crate::discovery::Sources::Unavailable {
+        if state.sources == crate::discovery::Sources::UNAVAILABLE {
             return Some("Provider disabled in Settings");
         }
         if self.marked_last {
@@ -1645,7 +1645,7 @@ impl InboxView {
         }
 
         if !retry
-            && state.sources != crate::discovery::Sources::Unavailable
+            && state.sources != crate::discovery::Sources::UNAVAILABLE
             && !is_drawn(Command::Refresh)
         {
             controls.push(("r", refresh, Command::Refresh));

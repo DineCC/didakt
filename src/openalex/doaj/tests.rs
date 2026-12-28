@@ -55,7 +55,7 @@ fn runtime() -> tokio::runtime::Runtime {
 #[test]
 fn search_is_literal_and_paging_never_loses_the_native_scope() {
     let mut query = recent();
-    assert!(!query.recover(Sources::All));
+    assert!(!query.recover(Sources::ALL));
     let request = url(&query.page(25)).unwrap();
     let path = percent_encoding::percent_decode_str(request.path()).decode_utf8_lossy();
     assert!(path.contains("bibjson.link.content_type:pdf AND bibjson.journal.language:EN"));

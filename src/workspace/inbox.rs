@@ -36,6 +36,8 @@ pub struct InboxState {
     viewed_doaj: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     viewed_europe_pmc: Option<OffsetDateTime>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    viewed_repositories: BTreeMap<String, OffsetDateTime>,
     follows: BTreeMap<String, Follow>,
     events: BTreeMap<String, InboxEvent>,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
@@ -117,16 +119,7 @@ impl InboxEvent {
     }
 
     fn provider(&self) -> Option<Provider> {
-        use crate::paper::PaperId;
-
-        Some(match &self.paper.id {
-            PaperId::Zotero { .. } => return None,
-            PaperId::Record { record_id } if record_id.starts_with('W') => Provider::OpenAlex,
-            PaperId::Doaj { .. } => Provider::Doaj,
-            PaperId::Record { .. } | PaperId::EuropePmc { .. } => Provider::EuropePmc,
-            PaperId::OpenAlex { .. } => Provider::OpenAlex,
-            PaperId::ArxivRecord { .. } | PaperId::Arxiv { .. } => Provider::Arxiv,
-        })
+        self.paper.id.provider()
     }
 
     fn merge_metadata(&mut self, paper: Paper, complete: bool) {
@@ -268,7 +261,7 @@ impl InboxState {
     fn project(&mut self, sources: crate::discovery::Sources) {
         self.sources = sources;
         self.follows.append(&mut self.paused);
-        if sources != crate::discovery::Sources::All {
+        if sources != crate::discovery::Sources::ALL {
             self.paused = self
                 .follows
                 .extract_if(.., |code, _| !sources.tracks(code))
@@ -294,6 +287,7 @@ impl InboxState {
             Some(Provider::Arxiv) => self.viewed_arxiv,
             Some(Provider::OpenAlex) => self.viewed_openalex,
             Some(Provider::EuropePmc) => self.viewed_europe_pmc,
+            Some(Provider::Repository(repo)) => self.viewed_repositories.get(repo.key()).copied(),
         };
         !event.seen_in_pdf_view
             && self.visible_at(event, today)
@@ -329,9 +323,18 @@ impl InboxState {
         through: OffsetDateTime,
         sources: crate::discovery::Sources,
     ) {
-        if sources == Sources::All {
+        if sources == Sources::ALL {
             self.last_viewed_arrival = self.last_viewed_arrival.max(Some(through));
             return;
+        }
+
+        for repo in crate::discovery::Repository::ALL {
+            if sources.allows(Provider::Repository(repo)) {
+                self.viewed_repositories
+                    .entry(repo.key().to_owned())
+                    .and_modify(|date| *date = (*date).max(through))
+                    .or_insert(through);
+            }
         }
 
         for (provider, checkpoint) in [

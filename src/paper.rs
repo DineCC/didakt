@@ -4,6 +4,8 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use crate::discovery::{Provider, Repository};
+
 // Untagged keeps the existing arXiv record and every embedded reference intact.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -32,6 +34,11 @@ pub enum PaperId {
         doaj_id: String,
         pdf_digest: String,
     },
+    Repository {
+        repository_id: String,
+        version: Option<NonZeroU32>,
+        pdf_digest: String,
+    },
     OpenAlex {
         openalex_id: String,
         pdf_digest: String,
@@ -47,6 +54,12 @@ pub(crate) fn valid_doaj_id(id: &str) -> bool {
 
 impl PaperId {
     pub(crate) fn record(key: &str) -> Option<Self> {
+        if Repository::identify(key).is_some() {
+            return Some(Self::Record {
+                record_id: key.to_owned(),
+            });
+        }
+
         let digits = key
             .strip_prefix('W')
             .or_else(|| key.strip_prefix("PMC"))
@@ -80,6 +93,17 @@ impl PaperId {
                     ..
                 }
         )
+    }
+
+    pub(crate) fn pdf_digest(&self) -> Option<&str> {
+        match self {
+            Self::Zotero { pdf_digest, .. } => pdf_digest.as_deref(),
+            Self::OpenAlex { pdf_digest, .. }
+            | Self::EuropePmc { pdf_digest, .. }
+            | Self::Doaj { pdf_digest, .. }
+            | Self::Repository { pdf_digest, .. } => Some(pdf_digest),
+            Self::Arxiv { .. } | Self::ArxivRecord { .. } | Self::Record { .. } => None,
+        }
     }
 
     /// Supply the arXiv identifier without its version suffix, including the archive prefix for legacy IDs.
@@ -137,6 +161,46 @@ impl PaperId {
         })
     }
 
+    pub(crate) fn repository(
+        work: &str,
+        version: Option<NonZeroU32>,
+        digest: &str,
+    ) -> Option<Self> {
+        let (repo, _) = Repository::identify(work)?;
+        if version.is_some() != repo.versioned() {
+            return None;
+        }
+        if blake3::Hash::from_hex(digest).ok()?.to_hex().as_str() != digest {
+            return None;
+        }
+
+        Some(Self::Repository {
+            repository_id: work.to_owned(),
+            version,
+            pdf_digest: digest.to_owned(),
+        })
+    }
+
+    pub(crate) fn provider(&self) -> Option<Provider> {
+        Some(match self {
+            Self::Zotero { .. } => return None,
+            Self::Arxiv { .. } | Self::ArxivRecord { .. } => Provider::Arxiv,
+            Self::OpenAlex { .. } => Provider::OpenAlex,
+            Self::Doaj { .. } => Provider::Doaj,
+            Self::EuropePmc { .. } => Provider::EuropePmc,
+            Self::Record { .. } | Self::Repository { .. } => {
+                let work = self.work_id();
+                if let Some((repo, _)) = Repository::identify(work) {
+                    Provider::Repository(repo)
+                } else if work.starts_with('W') {
+                    Provider::OpenAlex
+                } else {
+                    Provider::EuropePmc
+                }
+            }
+        })
+    }
+
     pub(crate) fn archive_url(&self) -> Option<String> {
         let Self::EuropePmc {
             pmcid,
@@ -160,6 +224,7 @@ impl PaperId {
             Self::ArxivRecord { submission, .. } => submission,
             Self::Arxiv { arxiv_id, .. } => arxiv_id,
             Self::EuropePmc { pmcid, .. } => pmcid,
+            Self::Repository { repository_id, .. } => repository_id,
             Self::Doaj { doaj_id, .. } => doaj_id,
             Self::OpenAlex { openalex_id, .. } => openalex_id,
         }
@@ -170,10 +235,19 @@ impl PaperId {
             Self::ArxivRecord { version, .. } | Self::Arxiv { version, .. } => Some(*version),
             Self::Zotero { .. }
             | Self::Record { .. }
-            | Self::Doaj { .. }
             | Self::OpenAlex { .. }
-            | Self::EuropePmc { .. } => None,
+            | Self::EuropePmc { .. }
+            | Self::Doaj { .. }
+            | Self::Repository { .. } => None,
         }
+    }
+
+    pub(crate) fn repository_edition(work: &str, digest: &str) -> Option<Self> {
+        let (key, version) = match work.split_once('.') {
+            Some((key, number)) => (key, Some(number.parse().ok()?)),
+            None => (work, None),
+        };
+        Self::repository(key, version, digest)
     }
 
     // Local fingerprints identify saved files, not bibliographic sources.
@@ -199,18 +273,63 @@ impl PaperId {
     }
 
     pub(crate) fn label(&self) -> String {
-        match self {
-            Self::Zotero { .. } => "Paper".to_owned(),
-            Self::Record { record_id } if record_id.starts_with('W') => format!("OpenAlex {self}"),
-            Self::Record { .. } => format!("Europe PMC {self}"),
-            Self::ArxivRecord { .. } | Self::Arxiv { .. } => format!("arXiv {self}"),
-            Self::EuropePmc { .. } => format!("Europe PMC {self}"),
-            Self::Doaj { .. } => format!("DOAJ {self}"),
-            Self::OpenAlex { .. } => format!("OpenAlex {self}"),
+        if let Some((repo, native)) = Repository::identify(self.work_id()) {
+            let name = repo.name();
+            if let Self::Repository {
+                version,
+                pdf_digest,
+                ..
+            } = self
+            {
+                let suffix = version.map_or_else(String::new, |v| format!("v{v}"));
+                return format!("{name} {native}{suffix}@{pdf_digest:.8}");
+            }
+
+            return format!("{name} {native}");
+        }
+        match self.provider() {
+            Some(provider) => format!("{} {self}", provider.name()),
+            None => "Paper".to_owned(),
         }
     }
 
     pub(crate) fn source_url(&self) -> String {
+        if let Some(Provider::Repository(repo)) = self.provider()
+            && let Some((_, native)) = Repository::identify(self.work_id())
+        {
+            return match (repo, self) {
+                (
+                    Repository::Hal,
+                    Self::Repository {
+                        version: Some(version),
+                        ..
+                    },
+                ) => format!("https://hal.science/{native}v{version}"),
+                (Repository::Hal, _) => format!("https://hal.science/{native}"),
+                (
+                    Repository::PsyArxiv,
+                    Self::Repository {
+                        version: Some(version),
+                        ..
+                    },
+                ) => format!("https://www.psyarxiv.org/preprint/{native}/v{version}.pdf"),
+                (Repository::PsyArxiv, _) => format!("https://www.psyarxiv.org/preprint/{native}"),
+                (Repository::Osti, _) => format!("https://www.osti.gov/biblio/{native}"),
+                (
+                    Repository::Elife,
+                    Self::Repository {
+                        version: Some(version),
+                        ..
+                    },
+                ) => format!("https://elifesciences.org/articles/{native}v{version}"),
+                (Repository::Usgs, _) => format!("https://pubs.usgs.gov/publication/{native}"),
+                (Repository::Elife, _) => format!("https://elifesciences.org/articles/{native}"),
+                (Repository::WorldBank, _) => {
+                    format!("https://documents.worldbank.org/curated/en/{native}")
+                }
+            };
+        }
+
         match self {
             Self::Zotero { .. } => String::new(),
             Self::Arxiv { .. } | Self::ArxivRecord { .. } => {
@@ -219,6 +338,7 @@ impl PaperId {
             Self::EuropePmc { pmcid, version, .. } => {
                 format!("https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}.{version}/")
             }
+            Self::Repository { .. } => String::new(),
             Self::Doaj { doaj_id, .. } => format!("https://doaj.org/article/{doaj_id}"),
             Self::OpenAlex { openalex_id, .. } => format!("https://openalex.org/{openalex_id}"),
             Self::Record { record_id } => {
@@ -240,6 +360,7 @@ impl PaperId {
             | Self::Zotero { .. }
             | Self::Record { .. }
             | Self::OpenAlex { .. }
+            | Self::Repository { .. }
             | Self::Doaj { .. }
             | Self::EuropePmc { .. } => String::new(),
         }
@@ -296,6 +417,17 @@ impl fmt::Display for PaperId {
             }
             Self::Record { record_id } => formatter.write_str(record_id),
             Self::Arxiv { arxiv_id, version } => write!(formatter, "{arxiv_id}v{version}"),
+            Self::Repository {
+                repository_id,
+                version,
+                pdf_digest,
+            } => {
+                formatter.write_str(repository_id)?;
+                if let Some(version) = version {
+                    write!(formatter, "v{version}")?;
+                }
+                write!(formatter, "@{pdf_digest:.8}")
+            }
             Self::EuropePmc {
                 pmcid,
                 version,
@@ -341,6 +473,11 @@ pub struct Publication {
     pub cited_by_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub medline_id: Option<String>,
+    // Repository feeds use the release day. A journal citation may predate it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_year: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_number: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indexed_at: Option<OffsetDateTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -389,8 +526,10 @@ impl Paper {
     }
 
     pub(crate) fn publication_year(&self) -> Option<i32> {
-        self.published_at
-            .map(|date| date.year())
+        self.publication
+            .as_ref()
+            .and_then(|info| info.journal_year)
+            .or_else(|| self.published_at.map(|date| date.year()))
             .or_else(|| self.publication.as_ref()?.year)
     }
 
@@ -419,8 +558,10 @@ impl Paper {
             return;
         };
 
+        current.journal_year = current.journal_year.or(fallback.journal_year);
         for (field, value) in [
             (&mut current.medline_id, fallback.medline_id),
+            (&mut current.report_number, fallback.report_number),
             (&mut current.doi, fallback.doi),
             (&mut current.venue, fallback.venue),
             (&mut current.volume, fallback.volume),

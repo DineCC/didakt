@@ -1,7 +1,10 @@
 //! Offline references. A citation describes the selected snapshot, never a title match.
 use std::collections::{HashMap, HashSet};
 
-use crate::paper::{Paper, PaperId};
+use crate::{
+    discovery::{Provider, Repository},
+    paper::{Paper, PaperId},
+};
 
 mod bibtex;
 mod names;
@@ -35,6 +38,7 @@ impl CitationStyle {
 #[derive(PartialEq)]
 enum Kind {
     Preprint,
+    Report,
     Article,
     Proceedings,
     Other,
@@ -47,6 +51,7 @@ struct Record<'a> {
     authors: Vec<Author>,
     year: Option<i32>,
     venue: Option<String>,
+    report_number: Option<String>,
     volume: Option<String>,
     issue: Option<String>,
     pages: Option<String>,
@@ -93,11 +98,20 @@ impl<'a> Record<'a> {
         let field = |value: Option<&str>| value.map(clean).filter(|s| !s.is_empty());
         let venue = field(publication.and_then(|p| p.venue.as_deref()));
 
+        let provider = paper.id.provider();
         let kind = if matches!(
-            paper.id,
-            PaperId::Arxiv { .. } | PaperId::ArxivRecord { .. }
+            provider,
+            Some(Provider::Arxiv | Provider::Repository(Repository::PsyArxiv))
         ) {
             Kind::Preprint
+        } else if matches!(
+            provider,
+            Some(Provider::Repository(
+                Repository::Usgs | Repository::WorldBank
+            ))
+        ) || publication.is_some_and(|p| p.report_number.is_some())
+        {
+            Kind::Report
         } else if let Some(name) = &venue {
             if name.to_ascii_lowercase().starts_with("proceedings of ")
                 && !name.starts_with("Proceedings of the National Academy")
@@ -117,10 +131,8 @@ impl<'a> Record<'a> {
             (start, _) => start,
         };
 
-        let openalex = matches!(paper.id, PaperId::OpenAlex { .. })
-            || matches!(&paper.id, PaperId::Record { record_id } if record_id.starts_with('W'));
-        let europe_pmc =
-            matches!(paper.id, PaperId::EuropePmc { .. } | PaperId::Record { .. }) && !openalex;
+        let openalex = provider == Some(Provider::OpenAlex);
+        let europe_pmc = provider == Some(Provider::EuropePmc);
         let authors = paper
             .authors
             .iter()
@@ -142,6 +154,7 @@ impl<'a> Record<'a> {
             authors,
             year: paper.publication_year(),
             venue,
+            report_number: field(publication.and_then(|p| p.report_number.as_deref())),
             volume: field(publication.and_then(|p| p.volume.as_deref())),
             issue: field(publication.and_then(|p| p.issue.as_deref())),
             pages,

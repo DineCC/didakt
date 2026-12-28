@@ -140,12 +140,12 @@ fn disabling_a_provider_cancels_its_search_and_rejects_retries_before_dispatch()
     client.submit(request.clone()).unwrap();
     assert!(updates.borrow_and_update().is_some());
 
-    client.set_sources(Sources::Arxiv);
+    client.set_sources(Sources::ARXIV);
     assert!(updates.borrow_and_update().is_none());
     assert!(client.submit(request.clone()).is_err());
     assert!(!updates.has_changed().unwrap());
 
-    client.set_sources(Sources::All);
+    client.set_sources(Sources::ALL);
     assert!(!updates.has_changed().unwrap());
     client.submit(request.clone()).unwrap();
     assert_eq!(updates.borrow().as_ref().unwrap().query, request.query);
@@ -168,131 +168,163 @@ fn missing_verifier_rejects_the_request_instead_of_using_arxiv() {
 
 #[test]
 fn every_source_intersection_dispatches_only_the_expected_requests() {
-    use Sources::*;
-
-    let choices = [
-        All,
-        Arxiv,
-        OpenAlex,
-        EuropePmc,
-        ArxivOpenAlex,
-        ArxivEuropePmc,
-        OpenAlexEuropePmc,
-        ArxivOpenAlexEuropePmc,
-        Doaj,
-        ArxivDoaj,
-        OpenAlexDoaj,
-        ArxivOpenAlexDoaj,
-        EuropePmcDoaj,
-        ArxivEuropePmcDoaj,
-        OpenAlexEuropePmcDoaj,
-        Unavailable,
-    ];
+    let choices = Sources::combinations();
     let cardiac = subject_route("d033", Feed::Recent, &[Provider::OpenAlex]).unwrap();
     let europe = Route::EuropePmc(Some("epmc:cardiology"));
     let doaj = Route::Doaj(Some("doaj:cardiology-and-cardiovascular-medicine"));
 
-    for enabled in choices {
-        for selected in choices {
-            let sources = selected.intersect(enabled);
-            let allows = |provider| enabled.allows(provider) && selected.allows(provider);
-            let global = if allows(Provider::OpenAlex) {
-                Some(Route::global())
-            } else if allows(Provider::Arxiv) {
-                Some(Route::Arxiv(None))
-            } else if allows(Provider::EuropePmc) {
-                Some(Route::EuropePmc(None))
-            } else {
-                allows(Provider::Doaj).then_some(Route::Doaj(None))
-            };
-            let scoped = if allows(Provider::OpenAlex) {
-                Some(cardiac)
-            } else if allows(Provider::EuropePmc) {
-                Some(europe)
-            } else {
-                allows(Provider::Doaj).then_some(doaj)
-            };
-            assert_eq!(sources.resolve(sources.global()), global);
-            assert_eq!(sources.resolve(cardiac), scoped);
-            assert_eq!(
-                sources.resolve(doaj),
-                allows(Provider::Doaj).then_some(doaj)
-            );
-            assert_eq!(
-                sources.resolve(europe),
-                allows(Provider::EuropePmc).then_some(europe)
-            );
-
-            let (arxiv, next_arxiv) = arxiv::Client::capture_requests();
-            let (external, mut updates) = openalex::Client::capture_requests();
-            let arrivals = external.capture_arrivals();
-            let client = Client {
-                sources: std::cell::Cell::new(sources),
-                arxiv,
-                openalex: Some(external),
-            };
-
-            for route in [
-                Route::global(),
-                Route::Arxiv(None),
-                Route::EuropePmc(None),
-                Route::Doaj(None),
-                cardiac,
-                europe,
-                doaj,
-            ] {
-                let query = Query::new(route, "heart").unwrap();
-                let request = Request {
-                    generation: 1,
-                    query: Some(query),
-                };
-                let result = client.submit(request);
-                if !allows(route.provider()) {
-                    assert!(result.is_err());
-                    assert!(!updates.has_changed().unwrap());
-                    continue;
-                }
-
-                result.unwrap();
-                let legacy = next_arxiv().query;
-                let dispatched = updates
-                    .borrow_and_update()
-                    .clone()
-                    .and_then(|request| request.query);
-                assert_ne!(legacy.is_some(), dispatched.is_some());
-                assert_eq!(legacy.or(dispatched).unwrap().route(), route);
-            }
-
-            let today = OffsetDateTime::now_utc().date();
-            for filter in [
-                ArrivalFilter::EuropePmc("epmc:cardiology"),
-                ArrivalFilter::Doaj("doaj:cardiology-and-cardiovascular-medicine"),
-                ArrivalFilter::OpenAlex(OpenAlexFilter::Field("17")),
-            ] {
-                let result = client.submit_arrivals(ArrivalRequest {
-                    include_without_pdf: false,
-                    generation: 1,
-                    filter,
-                    from: today,
-                    through: today,
-                    start: 0,
-                    known: Default::default(),
-                    continuation: false,
-                    previous_sample: Default::default(),
-                    checkpoint: None,
-                });
-                assert_eq!(result.is_ok(), allows(filter.provider()));
-                if result.is_ok() {
-                    assert_eq!(arrivals.borrow().as_ref().unwrap().filter, filter);
-                } else {
-                    assert!(
-                        arrivals
-                            .borrow()
-                            .as_ref()
-                            .is_none_or(|request| request.filter != filter)
-                    );
-                }
+    for &enabled in &choices {
+        for &selected in &choices {
+            let active = enabled.intersect(selected);
+            for provider in Provider::ALL {
+                assert_eq!(
+                    active.allows(provider),
+                    enabled.allows(provider) && selected.allows(provider)
+                );
             }
         }
+    }
+
+    // Each effective set has the same behavior regardless of which two user
+    // selections produced it. Dispatch once per distinct set.
+    for sources in choices {
+        let allows = |provider| sources.allows(provider);
+        let global = if allows(Provider::OpenAlex) {
+            Some(Route::global())
+        } else if allows(Provider::Arxiv) {
+            Some(Route::Arxiv(None))
+        } else if allows(Provider::EuropePmc) {
+            Some(Route::EuropePmc(None))
+        } else if allows(Provider::Doaj) {
+            Some(Route::Doaj(None))
+        } else {
+            Repository::ALL
+                .into_iter()
+                .find(|&repo| allows(Provider::Repository(repo)))
+                .map(|repo| Route::Repository(repo, None))
+        };
+        let scoped = if allows(Provider::OpenAlex) {
+            Some(cardiac)
+        } else if allows(Provider::EuropePmc) {
+            Some(europe)
+        } else if allows(Provider::Doaj) {
+            Some(doaj)
+        } else {
+            allows(Provider::Repository(Repository::Hal)).then_some(Route::Repository(
+                Repository::Hal,
+                Some("hal:cardiology-and-cardiovascular-medicine"),
+            ))
+        };
+        assert_eq!(sources.resolve(sources.global()), global);
+        assert_eq!(sources.resolve(cardiac), scoped);
+        assert_eq!(
+            sources.resolve(doaj),
+            allows(Provider::Doaj).then_some(doaj)
+        );
+
+        let (arxiv, next_arxiv) = arxiv::Client::capture_requests();
+        let (external, mut updates) = openalex::Client::capture_requests();
+        let arrivals = external.capture_arrivals();
+        let client = Client {
+            sources: std::cell::Cell::new(sources),
+            arxiv,
+            openalex: Some(external),
+        };
+
+        for route in [
+            Route::global(),
+            Route::Arxiv(None),
+            Route::EuropePmc(None),
+            Route::Repository(Repository::Hal, None),
+            Route::Repository(Repository::PsyArxiv, None),
+            Route::Repository(Repository::Osti, None),
+            Route::Repository(Repository::WorldBank, None),
+            Route::Repository(Repository::Elife, None),
+            Route::Repository(Repository::Usgs, None),
+            cardiac,
+            europe,
+            doaj,
+            Route::Doaj(None),
+        ] {
+            let query = Query::new(route, "heart").unwrap();
+            let request = Request {
+                generation: 1,
+                query: Some(query),
+            };
+            let result = client.submit(request);
+            if !allows(route.provider()) {
+                assert!(result.is_err());
+                assert!(!updates.has_changed().unwrap());
+                continue;
+            }
+
+            result.unwrap();
+            let legacy = next_arxiv().query;
+            let dispatched = updates
+                .borrow_and_update()
+                .clone()
+                .and_then(|request| request.query);
+            assert_ne!(legacy.is_some(), dispatched.is_some());
+            assert_eq!(legacy.or(dispatched).unwrap().route(), route);
+        }
+
+        let today = OffsetDateTime::now_utc().date();
+        for filter in [
+            ArrivalFilter::EuropePmc("epmc:cardiology"),
+            ArrivalFilter::Doaj("doaj:cardiology-and-cardiovascular-medicine"),
+            ArrivalFilter::Repository(Repository::Hal, "hal:materials-science"),
+            ArrivalFilter::Repository(Repository::PsyArxiv, "psyarxiv:clinical-psychology"),
+            ArrivalFilter::Repository(Repository::Osti, "osti:materials-science"),
+            ArrivalFilter::Repository(Repository::WorldBank, "worldbank:development"),
+            ArrivalFilter::Repository(Repository::Elife, "elife:neuroscience"),
+            ArrivalFilter::Repository(Repository::Usgs, "usgs:water-science-and-technology"),
+            ArrivalFilter::OpenAlex(OpenAlexFilter::Field("17")),
+        ] {
+            let result = client.submit_arrivals(ArrivalRequest {
+                include_without_pdf: false,
+                generation: 1,
+                filter,
+                from: today,
+                through: today,
+                start: 0,
+                known: Default::default(),
+                continuation: false,
+                previous_sample: Default::default(),
+                checkpoint: None,
+            });
+            assert_eq!(result.is_ok(), allows(filter.provider()));
+            if result.is_ok() {
+                assert_eq!(arrivals.borrow().as_ref().unwrap().filter, filter);
+            } else {
+                assert!(
+                    arrivals
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|request| request.filter != filter)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn every_persistable_source_choice_round_trips_by_name() {
+    for sources in Sources::combinations() {
+        if sources == Sources::UNAVAILABLE {
+            continue;
+        }
+        let value = serde_json::to_string(&sources).unwrap();
+        assert_eq!(serde_json::from_str::<Sources>(&value).unwrap(), sources);
+    }
+    for invalid in [
+        "",
+        "hal_hal",
+        "arxiv_",
+        "psyarxiv_extra",
+        "europe_pmc_osti_",
+        "other",
+        "all_usgs",
+    ] {
+        assert!(Sources::try_from(invalid.to_string()).is_err(), "{invalid}");
     }
 }

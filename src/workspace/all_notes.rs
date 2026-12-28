@@ -764,7 +764,7 @@ impl Workspace {
             }
             KeyCode::Char('/') => notes.start_search(),
             KeyCode::Char('s') if notes.behind.is_none() => {
-                let subjects = self.discovery.followed_in(crate::discovery::Sources::All);
+                let subjects = self.discovery.followed_in(crate::discovery::Sources::ALL);
                 let picker = Picker::subjects(subjects, notes.subjects.as_ref());
                 notes.subject_picker = Some(Box::new(picker));
             }

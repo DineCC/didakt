@@ -79,6 +79,15 @@ impl Dialog {
         let (source, date_label) = match &paper.id {
             PaperId::Zotero { .. } => (String::new(), "Published"),
             PaperId::ArxivRecord { .. } => (paper.id.source_url(), "Submitted"),
+            PaperId::Repository { .. } => (paper.id.label(), "Posted"),
+            PaperId::Record { .. }
+                if matches!(
+                    paper.id.provider(),
+                    Some(crate::discovery::Provider::Repository(_))
+                ) =>
+            {
+                (paper.id.source_url(), "Posted")
+            }
             PaperId::Record { .. } => (paper.id.source_url(), "Published"),
             PaperId::Arxiv { .. } => (paper.id.label(), "Submitted"),
             PaperId::Doaj { doaj_id, .. } => (format!("DOAJ {doaj_id}"), "Published"),
@@ -134,6 +143,9 @@ impl Dialog {
         }
 
         let mut citation = Vec::new();
+        if let Some(number) = present(&publication.report_number) {
+            citation.push(format!("Report {number}"));
+        }
         if let Some(volume) = present(&publication.volume) {
             citation.push(format!("Vol. {volume}"));
         }

@@ -18,6 +18,18 @@ use time::OffsetDateTime;
 const COLUMNS: u16 = 120;
 const ROWS: u16 = 28;
 const COMPACT_COLUMNS: u16 = 58;
+const PAPER_PROVIDERS: [&str; 10] = [
+    "OpenAlex",
+    "arXiv",
+    "Europe PMC",
+    "DOAJ",
+    "HAL",
+    "PsyArXiv",
+    "OSTI",
+    "World Bank",
+    "eLife",
+    "USGS",
+];
 const SIDEBAR_WIDTH: u16 = 24;
 const CHAT_LEFT: u16 = 75;
 const WAIT_FOR_WORKER: Duration = Duration::from_secs(5);
@@ -1378,21 +1390,20 @@ fn narrow_settings_keep_section_labels_and_borders_intact() {
 }
 
 #[test]
-fn compact_settings_show_all_four_provider_labels_with_focus() {
+fn compact_settings_reveal_the_whole_name_of_each_focused_provider() {
     let mut workspace = Workspace::default();
     prefix(&mut workspace, 's');
     press(&mut workspace, KeyCode::Down);
     press(&mut workspace, KeyCode::Enter);
 
-    let smallest = text(&draw(&workspace, 28, 6));
-    for label in ["General", "OA", "arXiv", "PMC", "DOAJ"] {
-        assert!(smallest.contains(label), "{smallest}");
+    for label in PAPER_PROVIDERS {
+        let providers = text(&draw(&workspace, 32, 9));
+        assert!(providers.contains(&format!("☑ {label}")), "{providers}");
+        press(&mut workspace, KeyCode::Down);
     }
-
-    let providers = text(&draw(&workspace, 32, 9));
-    for label in ["OpenAlex", "arXiv", "Europe PMC", "DOAJ"] {
-        assert!(providers.contains(label), "{providers}");
-    }
+    press(&mut workspace, KeyCode::Up);
+    press(&mut workspace, KeyCode::Home);
+    assert!(text(&draw(&workspace, 32, 9)).contains("☑ OpenAlex"));
 }
 
 #[test]
@@ -2497,19 +2508,19 @@ fn paper_sources_distinguish_unknown_and_zero_and_require_one_provider() {
         assert!(workspace.update_inbox_quota(new_limit));
         assert!(text(&draw(&workspace, width, height)).contains("0 / 2,000"));
 
-        press(&mut workspace, KeyCode::Enter);
-        press(&mut workspace, KeyCode::Down);
-        press(&mut workspace, KeyCode::Enter);
-        press(&mut workspace, KeyCode::Down);
-        press(&mut workspace, KeyCode::Enter);
-        press(&mut workspace, KeyCode::Down);
-        press(&mut workspace, KeyCode::Enter);
-        let blocked = text(&draw(&workspace, width, height));
-        assert!(blocked.contains("Keep one provider enabled"), "{blocked}");
-        assert!(blocked.contains("☐ Europe PMC"));
-        assert!(blocked.contains("☑ DOAJ"));
-        assert!(blocked.contains("☐ arXiv"));
-        assert!(blocked.contains("☐ OpenAlex"));
+        for (index, provider) in PAPER_PROVIDERS.into_iter().enumerate() {
+            if index > 0 {
+                press(&mut workspace, KeyCode::Down);
+            }
+            press(&mut workspace, KeyCode::Enter);
+            let rendered = text(&draw(&workspace, width, height));
+            if index + 1 == PAPER_PROVIDERS.len() {
+                assert!(rendered.contains("Keep one provider enabled"), "{rendered}");
+                assert!(rendered.contains(&format!("☑ {provider}")), "{rendered}");
+            } else {
+                assert!(rendered.contains(&format!("☐ {provider}")), "{rendered}");
+            }
+        }
 
         press(&mut workspace, KeyCode::Esc);
         prefix(&mut workspace, 's');
@@ -2550,11 +2561,9 @@ fn tab_navigation_keeps_provider_changes_in_the_dialog_until_apply() {
         assert!(draft.contains("☑ arXiv"), "{draft}");
         assert_eq!(search_error(), initial_error);
 
-        press(&mut workspace, KeyCode::Tab);
-        press(&mut workspace, KeyCode::Tab);
-        press(&mut workspace, KeyCode::Tab);
-        assert!(text(&draw(&workspace, COMPACT_COLUMNS, 18)).contains("☑ DOAJ"));
-        press(&mut workspace, KeyCode::Tab);
+        for _ in PAPER_PROVIDERS {
+            press(&mut workspace, KeyCode::Tab);
+        }
         assert!(text(&draw(&workspace, COMPACT_COLUMNS, 18)).contains("readable PDF"));
         press(&mut workspace, KeyCode::Tab);
         if apply {
@@ -2609,23 +2618,24 @@ fn settings_divider_separates_navigation_from_both_provider_rows_and_credit_mete
         assert_eq!(providers[(meter, bar)].bg, theme::READING_FILL);
         assert_eq!(providers[(balance - 3, bar)].bg, theme::READING_TRACK);
         let details = text(&providers);
-        for fact in [
-            "Papers across all fields",
-            "Science and math preprints",
-            "3 seconds",
-            "Open access journals",
-        ] {
-            assert!(details.contains(fact), "{details}");
-        }
+        assert!(details.contains("Papers across all fields"), "{details}");
         assert!(!details.contains("connection"));
         assert!(!details.contains("500 per"));
 
-        click_label(&mut workspace, &providers, "☑ DOAJ");
-        click_label(&mut workspace, &providers, "☑ Europe PMC");
         click_label(&mut workspace, &providers, "☑ arXiv");
+        for _ in &PAPER_PROVIDERS[2..] {
+            press(&mut workspace, KeyCode::Down);
+            press(&mut workspace, KeyCode::Enter);
+            draw(&workspace, width, height);
+        }
+        for _ in &PAPER_PROVIDERS[2..] {
+            press(&mut workspace, KeyCode::Up);
+            draw(&workspace, width, height);
+        }
         let paused = draw(&workspace, width, height);
-        assert_eq!(label_location(&paused, "☐ arXiv"), (second, arxiv));
+        assert_eq!(label_location(&paused, "☐ arXiv").0, second);
         assert!(text(&paused).contains("Science and math preprints"));
+        assert!(text(&paused).contains("3 seconds"));
         assert!(text(&paused).contains("Disabled"));
         press(&mut workspace, KeyCode::Up);
         press(&mut workspace, KeyCode::Enter);

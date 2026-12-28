@@ -805,7 +805,8 @@ impl Discovery {
 
     fn sort_options(&self) -> impl Iterator<Item = (Feed, &'static str)> {
         let route = self.eligible_route();
-        let best_match = route.is_some() && Query::has_keywords(&self.text);
+        let best_match = route.is_some_and(|route| route.provider().supports(Feed::BestMatch))
+            && Query::has_keywords(&self.text);
         let most_cited = route.is_some_and(|route| route.provider().supports(Feed::MostCited));
 
         [

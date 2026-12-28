@@ -11,6 +11,7 @@ use crate::arxiv::valid_arxiv_id;
 use crate::markdown;
 use crate::paper::PaperId;
 
+const REPOSITORY_PREFIX: &str = "didakt://repository/";
 const EUROPE_PMC_PREFIX: &str = "didakt://europe-pmc/";
 const DOAJ_PREFIX: &str = "didakt://doaj/";
 const OPENALEX_PREFIX: &str = "didakt://openalex/";
@@ -95,6 +96,14 @@ impl SourceLink {
                 let encoded_id = utf8_percent_encode(arxiv_id, ID_PATH_ENCODING);
                 format!("{SOURCE_PREFIX}{encoded_id}/v{version}")
             }
+            PaperId::Repository {
+                repository_id,
+                version,
+                pdf_digest,
+            } => {
+                let suffix = version.map_or_else(String::new, |v| format!(".{v}"));
+                format!("{REPOSITORY_PREFIX}{repository_id}{suffix}/{pdf_digest}")
+            }
             PaperId::EuropePmc {
                 pmcid,
                 version,
@@ -133,6 +142,9 @@ impl SourceLink {
             let (work, digest) = path.split_once('/')?;
             let (pmcid, version) = work.split_once('.')?;
             PaperId::europe_pmc(pmcid, version.parse().ok()?, digest)?
+        } else if let Some(path) = edition.strip_prefix(REPOSITORY_PREFIX) {
+            let (work, digest) = path.split_once('/')?;
+            PaperId::repository_edition(work, digest)?
         } else if let Some(path) = edition.strip_prefix(ZOTERO_PREFIX) {
             let (work, digest) = path.split_once('/')?;
             PaperId::zotero(work, Some(digest))?

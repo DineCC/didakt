@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
-use crate::discovery::Query;
+use crate::discovery::{Query, Sources};
 use crate::taxonomy::{Kind, Taxonomy};
 
 const VISIBLE_SUBJECTS: usize = 419;
@@ -322,44 +322,43 @@ fn disabled_or_unavailable_providers_never_widen_scope() {
                 assert_eq!(catalog.alternate(route, feed), None);
             }
 
-            for mask in 0..16 {
-                let enabled = |provider| {
-                    let bit = match provider {
-                        Provider::Arxiv => 1,
-                        Provider::OpenAlex => 2,
-                        Provider::EuropePmc => 4,
-                        Provider::Doaj => 8,
-                    };
-                    mask & bit != 0
-                };
-                let expected = [
-                    expected_arxiv,
-                    expected_openalex,
-                    expected_europe,
-                    expected_doaj,
-                ]
-                .into_iter()
-                .flatten()
-                .find(|route| enabled(route.provider()));
-                assert_eq!(
-                    subject.route_with(feed, enabled),
-                    expected,
-                    "{} {feed:?} {mask}",
-                    subject.id
-                );
-            }
-
             assert_eq!(subject.route_with(feed, |_| false), None);
             assert_eq!(arxiv_only, expected_arxiv, "{} {feed:?}", subject.id);
             assert_eq!(openalex_only, expected_openalex, "{} {feed:?}", subject.id);
             assert_eq!(europe_only, expected_europe, "{} {feed:?}", subject.id);
-            assert_eq!(
-                subject.route(feed),
-                expected_arxiv
-                    .or(expected_openalex)
-                    .or(expected_europe)
-                    .or(expected_doaj)
-            );
+            let mut candidates = [
+                expected_arxiv,
+                expected_openalex,
+                expected_europe,
+                expected_doaj,
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            if matches!(feed, Feed::Recent | Feed::BestMatch) {
+                for repository in Repository::ALL {
+                    if repository == Repository::Usgs && feed == Feed::BestMatch {
+                        continue;
+                    }
+                    if let Some(scope) = subject
+                        .repositories
+                        .iter()
+                        .find(|scope| scope.repository == repository)
+                    {
+                        candidates.push(Route::Repository(repository, Some(scope.key)));
+                    }
+                }
+            }
+
+            for enabled in Sources::combinations() {
+                let expected = candidates
+                    .iter()
+                    .copied()
+                    .find(|route| enabled.allows(route.provider()));
+                let actual = subject.route_with(feed, |provider| enabled.allows(provider));
+                assert_eq!(actual, expected, "{} {feed:?} {enabled:?}", subject.id);
+            }
+            assert_eq!(subject.route(feed), candidates.first().copied());
 
             if let Some(route) = europe_only {
                 assert_eq!(catalog.by_route(route).unwrap().id, subject.id);
@@ -399,4 +398,32 @@ fn display_codes_and_unknown_routes_cannot_be_used_as_native_filters() {
         assert!(catalog.by_route(route).is_none());
         assert_eq!(catalog.alternate(route, Feed::Recent), None);
     }
+}
+
+#[test]
+fn each_repository_scope_resolves_to_its_own_subject_only() {
+    let catalog = Catalog::bundled();
+    let mut keys = HashSet::new();
+    for subject in catalog.subjects() {
+        let mut providers = HashSet::new();
+        for scope in &subject.repositories {
+            assert!(providers.insert(scope.repository));
+            assert!(keys.insert(scope.key));
+            assert!(!scope.filters.is_empty());
+            assert_eq!(catalog.by_code(scope.key).unwrap().id, subject.id);
+
+            let route = scope.route();
+            assert_eq!(catalog.by_route(route).unwrap().id, subject.id);
+            assert_eq!(crate::taxonomy::subscription_route(scope.key), Some(route));
+            assert_eq!(catalog.alternate(route, Feed::Recent), None);
+            for enabled in Sources::combinations() {
+                let kept = enabled.allows(route.provider());
+                assert_eq!(enabled.resolve(route), kept.then_some(route));
+                assert_eq!(enabled.tracks(scope.key), kept);
+            }
+        }
+    }
+
+    let registry = include_str!("../../data/catalog/repositories.tsv");
+    assert_eq!(keys.len(), registry.lines().count() - 1);
 }

@@ -16,7 +16,10 @@ use tempfile::NamedTempFile;
 use super::{
     PDF_USER_AGENT, PdfCache, PreviewPdf, page_bounds_script, parse_page_dimensions, pdf_digest,
 };
-use crate::paper::PaperId;
+use crate::{
+    discovery::{DiscoveryError, Repository},
+    paper::PaperId,
+};
 
 const PMC_CLOUD: &str = "pmc-oa-opendata.s3.amazonaws.com";
 const MAX_DISCOVERY_PAGES: usize = 1_000;
@@ -24,7 +27,7 @@ const VALIDATION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REDIRECTS: usize = 3;
 const HTTPS_PORT: u16 = 443;
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(8);
-pub(super) const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
 const PDF_HEADER: &[u8] = b"%PDF-";
 
 pub(crate) fn external_url(source: &str) -> Option<Url> {
@@ -34,6 +37,9 @@ pub(crate) fn external_url(source: &str) -> Option<Url> {
     let domain = url.domain()?.trim_end_matches('.');
     let path = percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy();
     if is_pmc_bucket(domain, &path)
+        || domain == "api.archives-ouvertes.fr"
+        || domain == "api.hal.science"
+        || Repository::file_host(domain) == Some(Repository::PsyArxiv)
         || (domain == "www.ebi.ac.uk" && path.starts_with("/europepmc/"))
     {
         return None;
@@ -163,6 +169,10 @@ impl std::fmt::Display for ArchiveRestriction {
 
 impl std::error::Error for ArchiveRestriction {}
 
+fn denied(error: DiscoveryError) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, error.into_message())
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Publishers {
     hosts: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Host>>>>,
@@ -202,9 +212,9 @@ impl Publishers {
         Ok(hosts.entry(domain.to_owned()).or_default().clone())
     }
 
-    async fn send(&self, url: Url) -> io::Result<reqwest::Response> {
+    async fn reserve(&self, url: &Url) -> io::Result<tokio::sync::OwnedMutexGuard<Host>> {
         let host = self.host(url.domain().ok_or_else(unavailable)?.trim_end_matches('.'))?;
-        let mut state = host.lock().await;
+        let mut state = host.lock_owned().await;
         if state.retry > Some(tokio::time::Instant::now()) {
             return Err(unavailable());
         }
@@ -213,28 +223,75 @@ impl Publishers {
         }
 
         state.next = Some(tokio::time::Instant::now() + Duration::from_millis(500));
-        let response = request(url).await?;
-        let delay = crate::openalex::retry_after(response.headers());
-        if matches!(response.status().as_u16(), 401 | 403 | 429 | 451 | 503) || delay.is_some() {
-            state.restrict(delay);
-            return Err(unavailable());
-        }
-
-        Ok(response)
+        Ok(state)
     }
 }
 
+fn check_response(
+    cache: &PdfCache,
+    repository: Option<Repository>,
+    publisher: Option<&mut Host>,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> io::Result<()> {
+    // Indirect copies share both limits. Record both pauses before rejecting the response.
+    if let Some(repo) = repository {
+        cache.repositories.gate(repo).observe(status, headers);
+    }
+
+    if let Some(host) = publisher {
+        let delay = crate::openalex::retry_after(headers);
+        if matches!(status.as_u16(), 401 | 403 | 429 | 451 | 503) || delay.is_some() {
+            host.restrict(delay);
+            return Err(unavailable());
+        }
+    }
+
+    if let Some(repo) = repository {
+        cache
+            .repositories
+            .gate(repo)
+            .available(repo)
+            .map_err(denied)?;
+    }
+    Ok(())
+}
+
 async fn fetch(
+    cache: &PdfCache,
     mut url: Url,
     file: &mut NamedTempFile,
     publishers: Option<&Publishers>,
     redirect: fn(&str) -> Option<Url>,
+    pinned: Option<Repository>,
 ) -> io::Result<()> {
     for _ in 0..=MAX_REDIRECTS {
-        let mut response = match publishers {
-            Some(publishers) => publishers.send(url).await?,
-            None => request(url).await?,
+        let repository = url.domain().and_then(Repository::file_host);
+        let _permit = match repository {
+            Some(repo) => Some(
+                cache
+                    .repositories
+                    .gate(repo)
+                    .reserve(repo)
+                    .await
+                    .map_err(denied)?,
+            ),
+            None => None,
         };
+        let mut publisher = match publishers {
+            Some(publishers) => Some(publishers.reserve(&url).await?),
+            None => None,
+        };
+        let mut response = request(url).await?;
+        check_response(
+            cache,
+            repository,
+            publisher.as_deref_mut(),
+            response.status(),
+            response.headers(),
+        )?;
+        drop(publisher);
+
         if response.url().host_str() == Some(PMC_CLOUD)
             && (response.status().is_redirection()
                 || matches!(response.status().as_u16(), 401 | 403 | 429 | 503))
@@ -252,7 +309,13 @@ async fn fetch(
                 .and_then(|value| value.to_str().ok())
                 .and_then(|path| response.url().join(path).ok())
                 .ok_or_else(unavailable)?;
-            url = redirect(target.as_str()).ok_or_else(unavailable)?;
+            url = if let Some(repo) = pinned {
+                // Portals may change hosts, but never the requested edition.
+                repository_redirect(repo, response.url(), target.as_str())
+                    .ok_or_else(unavailable)?
+            } else {
+                redirect(target.as_str()).ok_or_else(unavailable)?
+            };
             continue;
         }
 
@@ -289,10 +352,31 @@ async fn fetch(
     Err(unavailable())
 }
 
+fn repository_redirect(repo: Repository, from: &Url, source: &str) -> Option<Url> {
+    let url = public_url(source)?;
+    if !repo.permits_host(&url) || url.path() != from.path() || url.query() != from.query() {
+        return None;
+    }
+    Some(url)
+}
+
 impl PdfCache {
+    pub(crate) async fn stage_repository(
+        &self,
+        work: &str,
+        version: Option<std::num::NonZeroU32>,
+        source: &str,
+    ) -> io::Result<NamedTempFile> {
+        let (repo, native) = Repository::identify(work).ok_or_else(unavailable)?;
+        let url = public_url(source)
+            .filter(|url| repo.permits_file(native, version, url))
+            .ok_or_else(unavailable)?;
+        self.stage_url(url, None, external_url, Some(repo)).await
+    }
+
     pub(crate) async fn stage_external(&self, source: &str) -> io::Result<NamedTempFile> {
         let url = external_url(source).ok_or_else(unavailable)?;
-        self.stage_url(url, Some(&self.publishers), external_url)
+        self.stage_url(url, Some(&self.publishers), external_url, None)
             .await
     }
 
@@ -300,12 +384,12 @@ impl PdfCache {
         let url = public_url(source)
             .filter(|url| url.domain() == Some(PMC_CLOUD))
             .ok_or_else(unavailable)?;
-        self.stage_url(url, None, external_url).await
+        self.stage_url(url, None, external_url, None).await
     }
 
     pub(crate) async fn stage_publisher(&self, source: &str) -> io::Result<NamedTempFile> {
         let url = publisher_url(source).ok_or_else(unavailable)?;
-        self.stage_url(url, Some(&self.publishers), publisher_url)
+        self.stage_url(url, Some(&self.publishers), publisher_url, None)
             .await
     }
 
@@ -314,12 +398,13 @@ impl PdfCache {
         url: Url,
         publishers: Option<&Publishers>,
         redirect: fn(&str) -> Option<Url>,
+        pinned: Option<Repository>,
     ) -> io::Result<NamedTempFile> {
         fs::create_dir_all(self.directory())?;
         let mut staged = NamedTempFile::new_in(self.directory())?;
         tokio::time::timeout(
             TRANSFER_TIMEOUT,
-            fetch(url, &mut staged, publishers, redirect),
+            fetch(self, url, &mut staged, publishers, redirect, pinned),
         )
         .await??;
 
@@ -351,7 +436,7 @@ impl PdfCache {
             .arg(staged.path())
             .arg(MAX_DISCOVERY_PAGES.to_string());
         let doaj = crate::paper::valid_doaj_id(work);
-        if version.is_some() || doaj {
+        if doaj || version.is_some() || Repository::identify(work).is_some() {
             command.arg("readable");
         }
         let child = command
@@ -364,9 +449,13 @@ impl PdfCache {
 
         let digest = pdf_digest(staged.path())?;
         let id = match version {
-            Some(version) => PaperId::europe_pmc(work, version, &digest),
+            Some(version) if work.starts_with("PMC") => PaperId::europe_pmc(work, version, &digest),
+            _ if Repository::identify(work).is_some() => {
+                PaperId::repository(work, version, &digest)
+            }
             None if doaj => PaperId::doaj(work, &digest),
             None => PaperId::openalex(work, &digest),
+            Some(_) => None,
         }
         .ok_or_else(unavailable)?;
 
@@ -384,23 +473,8 @@ pub(super) fn check_edition_digest(
     id: &PaperId,
     digest: impl FnOnce() -> io::Result<String>,
 ) -> io::Result<()> {
-    if let PaperId::OpenAlex {
-        pdf_digest: expected,
-        ..
-    }
-    | PaperId::Zotero {
-        pdf_digest: Some(expected),
-        ..
-    }
-    | PaperId::Doaj {
-        pdf_digest: expected,
-        ..
-    }
-    | PaperId::EuropePmc {
-        pdf_digest: expected,
-        ..
-    } = id
-        && digest()? != *expected
+    if let Some(expected) = id.pdf_digest()
+        && digest()? != expected
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -437,6 +511,31 @@ mod tests {
     }
 
     #[test]
+    fn indirect_repository_throttling_pauses_both_routes_only_for_that_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = PdfCache::new(directory.path().to_owned());
+        let mut publisher = Host::default();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "600".parse().unwrap());
+        let before = tokio::time::Instant::now();
+
+        let result = check_response(
+            &cache,
+            Some(Repository::Hal),
+            Some(&mut publisher),
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+        );
+
+        assert!(result.is_err());
+        assert!(publisher.retry.unwrap() >= before + Duration::from_secs(600));
+        let hal = cache.repositories.gate(Repository::Hal);
+        assert!(hal.available(Repository::Hal).is_err());
+        let osti = cache.repositories.gate(Repository::Osti);
+        assert!(osti.available(Repository::Osti).is_ok());
+    }
+
+    #[test]
     fn doaj_restricted_publisher_leaves_no_staged_copy() {
         let directory = tempfile::tempdir().unwrap();
         let cache = PdfCache::new(directory.path().to_owned());
@@ -451,6 +550,99 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), unavailable().to_string());
         assert!(directory.path().read_dir().unwrap().next().is_none());
         assert!(publisher_url("https://export.arxiv.org/paper.pdf").is_none());
+    }
+
+    #[test]
+    fn repository_redirects_preserve_the_trusted_host_family_and_edition() {
+        let hal = Url::parse("https://hal.science/halshs-03721216v1/document").unwrap();
+        let portal = "https://shs.hal.science/halshs-03721216v1/document";
+        assert!(repository_redirect(Repository::Hal, &hal, portal).is_some());
+
+        for url in [
+            "https://hal.science/halshs-03721216v2/document",
+            "https://hal.science/halshs-03721216v1/document?file=2",
+            "https://hal.science.example.org/halshs-03721216v1/document",
+            "https://api.hal.science./halshs-03721216v1/document",
+            "https://www.osti.gov/halshs-03721216v1/document",
+        ] {
+            assert!(
+                repository_redirect(Repository::Hal, &hal, url).is_none(),
+                "{url}"
+            );
+        }
+
+        let path = "/curated/en/123456789012345678/pdf/report.pdf";
+        let bank = Url::parse(&format!("https://documents.worldbank.org{path}")).unwrap();
+        let mirror = format!("https://documents1.worldbank.org{path}");
+        assert!(repository_redirect(Repository::WorldBank, &bank, &mirror).is_some());
+        let other = mirror.replace("report.pdf", "other.pdf");
+        assert!(repository_redirect(Repository::WorldBank, &bank, &other).is_none());
+    }
+
+    #[test]
+    fn indirect_copies_and_reader_repairs_respect_repository_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = PdfCache::new(directory.path().to_owned());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        for url in [
+            "https://www.psyarxiv.org/preprint/4gtzd/v1.pdf",
+            "https://psyarxiv.org./preprint/4gtzd/v1.pdf",
+            "https://api.hal.science/search",
+            "https://api.archives-ouvertes.fr/search",
+        ] {
+            assert!(external_url(url).is_none());
+        }
+
+        cache.repositories.gate(Repository::Hal).pause(None);
+        let file = "https://hal.science/hal-03721216v1/document";
+        let denied = runtime.block_on(cache.stage_external(file)).unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+
+        let version = std::num::NonZeroU32::new(1);
+        let id = PaperId::repository("PSY-4gtzd", version, &"a".repeat(64)).unwrap();
+        let wrong = "https://www.psyarxiv.org/preprint/4gtzd/v2.pdf";
+        let repair = cache.stage_edition(&id, wrong);
+        let error = runtime.block_on(repair).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        cache.repositories.gate(Repository::PsyArxiv).pause(None);
+        let file = "https://www.psyarxiv.org/preprint/4gtzd/v1.pdf";
+        let repair = cache.stage_edition(&id, file);
+        let error = runtime.block_on(repair).unwrap_err();
+        assert!(error.to_string().contains("PsyArXiv paused"));
+    }
+
+    #[test]
+    fn saved_repository_files_reopen_offline_and_reject_changed_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = PdfCache::new(directory.path().to_owned());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut file = NamedTempFile::new_in(directory.path()).unwrap();
+        file.write_all(include_bytes!("../../tests/fixtures/pixel-smoke.pdf"))
+            .unwrap();
+        let version = std::num::NonZeroU32::new(2);
+        let id = runtime
+            .block_on(cache.accept_copy("HAL-hal-12345678", version, file))
+            .unwrap();
+        cache.open(&id, "").unwrap();
+        drop(cache);
+
+        let restored = PdfCache::new(directory.path().to_owned());
+        restored
+            .repositories
+            .configure(crate::discovery::Sources::UNAVAILABLE);
+        restored.open(&id, "").unwrap();
+        let path = restored.cached_path(&id).unwrap();
+        let mut changed = fs::OpenOptions::new().append(true).open(path).unwrap();
+        changed.write_all(b"\n").unwrap();
+        assert!(restored.open(&id, "").is_err());
     }
 
     #[test]
@@ -632,5 +824,72 @@ mod tests {
         )
         .unwrap();
         assert!(cache.open(&id, "").is_err());
+    }
+
+    #[test]
+    fn repository_repair_rejects_wrong_editions_and_respects_pauses_before_transfer() {
+        use std::num::NonZeroU32;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cache = PdfCache::new(directory.path().to_owned());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let version = NonZeroU32::new(2);
+        cache.repositories.gate(Repository::Hal).pause(None);
+        cache.repositories.gate(Repository::PsyArxiv).pause(None);
+
+        let url = "https://hal.science/hal-12345678v2/document";
+        let digest = "a".repeat(64);
+        let hal = PaperId::repository("HAL-hal-12345678", version, &digest).unwrap();
+        let repair = cache.stage_edition(&hal, url);
+        assert_eq!(
+            runtime.block_on(repair).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let wrong = cache.stage_repository("HAL-hal-12345678", NonZeroU32::new(1), url);
+        assert_eq!(
+            runtime.block_on(wrong).unwrap_err().to_string(),
+            unavailable().to_string()
+        );
+
+        let preprint = "https://www.psyarxiv.org/preprint/abcd3/v2.pdf";
+        let psy = PaperId::repository("PSY-abcd3", version, &digest).unwrap();
+        let repair = cache.stage_edition(&psy, preprint);
+        assert!(
+            runtime
+                .block_on(repair)
+                .unwrap_err()
+                .to_string()
+                .contains("paused")
+        );
+        assert!(directory.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn repository_success_does_not_clear_an_existing_pause_or_restrict_a_publisher() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = PdfCache::new(directory.path().to_owned());
+        let mut host = Host::default();
+        let headers = reqwest::header::HeaderMap::new();
+        let check = |publisher| {
+            check_response(
+                &cache,
+                Some(Repository::Hal),
+                publisher,
+                reqwest::StatusCode::OK,
+                &headers,
+            )
+        };
+        check(Some(&mut host)).unwrap();
+        cache.repositories.gate(Repository::Hal).pause(None);
+        assert_eq!(
+            check(None).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(host.retry.is_none());
     }
 }

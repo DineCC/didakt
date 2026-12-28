@@ -12,7 +12,8 @@ use uuid::Uuid;
 use crate::{
     arxiv::{CoverageCompletion, CoverageRequest, CoverageResult},
     discovery::{
-        ArrivalBatch, ArrivalCompletion, DiscoveryError, OpenAlexQuota, Provider, Sources,
+        ArrivalBatch, ArrivalCompletion, DiscoveryError, OpenAlexQuota, Provider, Repository,
+        Sources,
     },
     pdf::PdfCache,
     taxonomy::{subscription_label, subscription_route},
@@ -189,6 +190,7 @@ impl Follow {
                     crate::discovery::Route::OpenAlex(_)
                         | crate::discovery::Route::Doaj(_)
                         | crate::discovery::Route::EuropePmc(_)
+                        | crate::discovery::Route::Repository(..)
                 )
             )
     }
@@ -507,7 +509,7 @@ impl Inbox {
     }
 
     pub(in crate::workspace) fn filter_providers(&mut self, sources: Sources, choice: Sources) {
-        self.explicit_provider = choice != Sources::All;
+        self.explicit_provider = choice != Sources::ALL;
         self.set_sources(sources);
     }
 
@@ -515,7 +517,7 @@ impl Inbox {
         // Disabling a provider can narrow a pending visit. Only a new visit can expand it.
         if let Some(visit) = &mut self.acknowledge_after_load {
             visit.sources = visit.sources.intersect(sources);
-            if visit.sources == Sources::Unavailable {
+            if visit.sources == Sources::UNAVAILABLE {
                 self.acknowledge_after_load = None;
             }
         }
@@ -843,7 +845,7 @@ impl Inbox {
         self.storage_error = Some(format!("Inbox storage: {error}"));
     }
 
-    pub(super) fn update_quota(&mut self, quota: OpenAlexQuota) -> bool {
+    pub(super) fn update_quota(&mut self, quota: OpenAlexQuota, mut paused: Sources) -> bool {
         let previous = self.quota.replace(quota);
         let changed = previous.is_none_or(|old| {
             old.remaining != quota.remaining
@@ -852,19 +854,22 @@ impl Inbox {
                 || old.retry_in.map(retry_minutes) != quota.retry_in.map(retry_minutes)
         });
 
-        let paused = quota.retry_in.is_some();
-        let pause_changed = self.view.quota_paused != paused;
-        self.view.quota_paused = paused;
+        if quota.retry_in.is_some() {
+            paused = paused.including(Provider::OpenAlex);
+        }
+        let pause_changed = self.view.paused_sources != paused;
+        self.view.paused_sources = paused;
 
-        // OpenAlex can run out of credits after a mixed batch has been queued.
+        // A provider can pause after a mixed batch has been queued.
         let pending = self.arrivals.pending.len();
-        if paused {
+        if paused != Sources::UNAVAILABLE {
             self.arrivals.pending.retain(|check| {
                 if !self.view.quota_blocks(&check.subject) {
                     return true;
                 }
 
                 self.view.checking.remove(&check.subject);
+                self.batch.remove(&check.subject);
                 if !check.continuation {
                     self.view.deferred.insert(check.subject.clone());
                 }
@@ -898,13 +903,10 @@ impl Inbox {
                 continue;
             }
 
-            let provider = match subscription_route(subject).map(|route| route.provider()) {
-                Some(Provider::EuropePmc) => "Europe PMC",
-                Some(Provider::Doaj) => "DOAJ",
-                Some(Provider::OpenAlex) => "OpenAlex",
-                Some(Provider::Arxiv) => "arXiv",
-                None => continue,
+            let Some(route) = subscription_route(subject) else {
+                continue;
             };
+            let provider = route.provider().name();
             *label = format!("{provider} / {label}");
         }
         labels
@@ -1019,7 +1021,7 @@ impl Inbox {
                 Some(crate::discovery::Route::OpenAlex(_))
             )
         });
-        let mut quota_warning = None;
+        let mut quota_warnings = Vec::new();
         if has_openalex && let Some(quota) = self.quota {
             let estimate = if quota.estimated { "~" } else { "" };
             status.insert(
@@ -1030,10 +1032,21 @@ impl Inbox {
                 ),
             );
             if let Some(wait) = quota.retry_in {
-                quota_warning = Some(format!(
+                quota_warnings.push(format!(
                     "OpenAlex limit. Retry in {} min",
                     retry_minutes(wait)
                 ));
+            }
+        }
+
+        for repo in Repository::ALL {
+            let provider = Provider::Repository(repo);
+            if self.view.paused_sources.allows(provider)
+                && follows
+                    .clone()
+                    .any(|(key, _)| Sources::only(provider).tracks(key))
+            {
+                quota_warnings.push(format!("{} paused requests. Try again later.", repo.name()));
             }
         }
 
@@ -1069,7 +1082,7 @@ impl Inbox {
         } else {
             if self.state.follows.is_empty()
                 && status.is_empty()
-                && self.state.sources != Sources::Unavailable
+                && self.state.sources != Sources::UNAVAILABLE
             {
                 if !self.state.paused.is_empty() {
                     status.push("No starred subjects for this provider".into());
@@ -1083,9 +1096,9 @@ impl Inbox {
         if has_external && let Some(coverage) = self.view.coverage(&self.state) {
             last_success = Some(coverage.into());
         }
-        let quota_paused = quota_warning.is_some();
-        if let Some(warning) = quota_warning {
-            problems.insert(0, warning);
+        let quota_paused = !quota_warnings.is_empty();
+        if quota_paused {
+            problems.splice(0..0, quota_warnings);
             limited = true;
         }
 
@@ -1100,7 +1113,7 @@ impl Inbox {
         let retry = !errors.is_empty() || !problems.is_empty();
         let offer_browse = self.view.empty_unfiltered_feed()
             && self.has_no_follows()
-            && self.state.sources != Sources::Unavailable
+            && self.state.sources != Sources::UNAVAILABLE
             && !retry
             && checking.is_none()
             && status.is_empty();
@@ -1396,22 +1409,72 @@ mod tests {
         inbox.awaiting_initial_state = true;
         inbox.acknowledge_visible_arrivals();
 
-        inbox.set_sources(Sources::Arxiv);
-        inbox.set_sources(Sources::Arxiv);
+        inbox.set_sources(Sources::ARXIV);
+        inbox.set_sources(Sources::ARXIV);
         assert_eq!(
             inbox.acknowledge_after_load.map(|visit| visit.sources),
-            Some(Sources::Arxiv)
+            Some(Sources::ARXIV)
         );
 
-        inbox.set_sources(Sources::OpenAlex);
-        inbox.set_sources(Sources::All);
+        inbox.set_sources(Sources::OPEN_ALEX);
+        inbox.set_sources(Sources::ALL);
         assert_eq!(inbox.acknowledge_after_load, None);
 
         inbox.acknowledge_visible_arrivals();
         assert_eq!(
             inbox.acknowledge_after_load.map(|visit| visit.sources),
-            Some(Sources::All)
+            Some(Sources::ALL)
         );
+    }
+
+    #[test]
+    fn a_repository_pause_defers_only_its_own_subjects_before_or_after_queueing() {
+        let now = OffsetDateTime::now_utc();
+        let hal = "hal:machine-learning";
+        let other = "osti:materials-science";
+        let paused = Sources::only(Provider::Repository(Repository::Hal));
+        for before in [true, false] {
+            let mut inbox = Inbox::default();
+            for subject in [hal, other, "field:17"] {
+                inbox.state.follow(subject, now);
+            }
+            if before {
+                inbox.update_quota(OpenAlexQuota::default(), paused);
+            }
+
+            inbox.queue_refresh(now, Refresh::Automatic);
+            if !before {
+                assert_eq!(inbox.arrivals.running().count(), 3);
+                inbox.update_quota(OpenAlexQuota::default(), paused);
+            }
+            let queued: BTreeSet<_> = inbox
+                .arrivals
+                .running()
+                .map(|check| check.subject.as_str())
+                .collect();
+            assert_eq!(queued, BTreeSet::from([other, "field:17"]));
+            assert_eq!(inbox.view.deferred, BTreeSet::from([hal.into()]));
+            assert!(
+                inbox
+                    .status()
+                    .problems
+                    .iter()
+                    .any(|text| text.contains("HAL"))
+            );
+
+            let limited = OpenAlexQuota {
+                retry_in: Some(std::time::Duration::from_secs(90)),
+                ..OpenAlexQuota::default()
+            };
+            inbox.update_quota(limited, paused);
+            assert_eq!(inbox.arrivals.running().count(), 1);
+            assert_eq!(inbox.arrivals.running().next().unwrap().subject, other);
+
+            inbox.update_quota(OpenAlexQuota::default(), Sources::UNAVAILABLE);
+            inbox.queue_refresh(now, Refresh::All(Sources::ALL));
+            assert_eq!(inbox.arrivals.running().count(), 3);
+            assert!(inbox.view.deferred.is_empty());
+        }
     }
 
     #[test]
@@ -1462,7 +1525,7 @@ mod tests {
         inbox.apply_filter(None);
         assert!(inbox.status().lines.contains(&imported));
 
-        inbox.set_sources(Sources::OpenAlex);
+        inbox.set_sources(Sources::OPEN_ALEX);
         assert!(!inbox.status().lines.contains(&imported));
     }
 
@@ -1482,10 +1545,10 @@ mod tests {
         });
         assert!(inbox.status().offer_browse);
 
-        inbox.set_sources(Sources::Unavailable);
+        inbox.set_sources(Sources::UNAVAILABLE);
         assert!(!inbox.status().offer_browse);
 
-        inbox.set_sources(Sources::OpenAlex);
+        inbox.set_sources(Sources::OPEN_ALEX);
         inbox.replace_state(state_with_saved_subset());
         assert!(inbox.state.follows.is_empty());
         assert!(!inbox.status().offer_browse);
@@ -1499,7 +1562,7 @@ mod tests {
         assert_eq!(inbox.view.latest_day, None);
         assert!(inbox.status().retry);
 
-        inbox.filter_providers(Sources::Arxiv, Sources::Arxiv);
+        inbox.filter_providers(Sources::ARXIV, Sources::ARXIV);
         let status = inbox.status();
         assert!(status.retry);
         assert_eq!(status.errors, ["Inbox storage: read failed"]);
@@ -1532,7 +1595,7 @@ mod tests {
         state.follow("field:17", at);
 
         inbox.awaiting_initial_state = true;
-        inbox.filter_providers(Sources::OpenAlex, Sources::OpenAlex);
+        inbox.filter_providers(Sources::OPEN_ALEX, Sources::OPEN_ALEX);
         let scope = inbox.manual_refresh();
         inbox.refresh_pending.push_back(scope);
         let snapshot = serde_json::to_vec(&state).unwrap();
@@ -1547,7 +1610,7 @@ mod tests {
         });
         assert!(inbox.arrivals.running().next().is_none());
 
-        inbox.filter_providers(Sources::All, Sources::All);
+        inbox.filter_providers(Sources::ALL, Sources::ALL);
         assert_eq!(inbox.view.subjects, saved);
     }
 
@@ -1565,11 +1628,11 @@ mod tests {
             inbox.awaiting_initial_state = true;
             inbox.start_with_state(state);
 
-            inbox.set_sources(Sources::Arxiv);
+            inbox.set_sources(Sources::ARXIV);
             let expected = mixed.then(|| BTreeSet::from(["cs.AI".to_owned()]));
             assert_eq!(inbox.view.subjects, expected);
 
-            inbox.set_sources(Sources::All);
+            inbox.set_sources(Sources::ALL);
             assert_eq!(inbox.view.subjects, Some(selected));
         }
     }
@@ -1588,12 +1651,12 @@ mod tests {
         let mut inbox = Inbox::default();
         inbox.awaiting_initial_state = true;
         inbox.start_with_state(serde_json::from_slice(&snapshot).unwrap());
-        inbox.set_sources(Sources::Arxiv);
+        inbox.set_sources(Sources::ARXIV);
         let scope = inbox.manual_refresh();
         inbox.refresh_pending.push_back(scope);
 
         // Re-enable OpenAlex while the worker is reading the subscriptions.
-        inbox.set_sources(Sources::All);
+        inbox.set_sources(Sources::ALL);
         inbox.apply_reply(Reply::Refreshed {
             at,
             data: Ok((state, BTreeSet::new())),
@@ -1653,8 +1716,8 @@ mod tests {
     #[test]
     fn refresh_before_load_matches_the_visible_filter_when_a_saved_provider_is_disabled() {
         for (sources, enabled, hidden) in [
-            (Sources::Arxiv, "cs.AI", "field:17"),
-            (Sources::OpenAlex, "field:17", "cs.AI"),
+            (Sources::ARXIV, "cs.AI", "field:17"),
+            (Sources::OPEN_ALEX, "field:17", "cs.AI"),
         ] {
             for before_load in [false, true] {
                 let selected = BTreeSet::from([hidden.to_owned()]);
@@ -1683,11 +1746,11 @@ mod tests {
 
         let mut inbox = Inbox::default();
         inbox.awaiting_initial_state = true;
-        inbox.set_sources(Sources::Arxiv);
+        inbox.set_sources(Sources::ARXIV);
         let scope = inbox.manual_refresh();
         inbox.refresh_pending.push_back(scope);
 
-        inbox.set_sources(Sources::All);
+        inbox.set_sources(Sources::ALL);
         inbox.apply_reply(Reply::Loaded(Ok(loaded)));
         inbox.apply_reply(Reply::Refreshed {
             at,
@@ -1714,7 +1777,7 @@ mod tests {
         inbox.refresh_pending.push_back(scope);
 
         // The storage worker still has the unfiltered snapshot from before Apply.
-        inbox.set_sources(Sources::OpenAlex);
+        inbox.set_sources(Sources::OPEN_ALEX);
         inbox.apply_reply(Reply::Refreshed {
             at,
             data: Ok((state, BTreeSet::new())),
@@ -1724,7 +1787,7 @@ mod tests {
         assert!(inbox.arrivals.running().next().is_none());
         assert!(inbox.view.subjects.is_none());
 
-        inbox.set_sources(Sources::All);
+        inbox.set_sources(Sources::ALL);
         assert_eq!(inbox.view.subjects, selection);
     }
 
@@ -1739,10 +1802,10 @@ mod tests {
         inbox.arrivals.saving = Check::new(&inbox.state, "field:17", at, false);
         assert!(inbox.arrivals.saving.is_some());
         inbox.arrivals.committing = true;
-        inbox.set_sources(Sources::Arxiv);
+        inbox.set_sources(Sources::ARXIV);
         assert!(inbox.arrivals.saving.is_none());
 
-        inbox.set_sources(Sources::All);
+        inbox.set_sources(Sources::ALL);
         inbox.queue_refresh(at, Refresh::Automatic);
         assert!(inbox.arrivals.take(&inbox.state).is_none());
 
@@ -1769,10 +1832,10 @@ mod tests {
         inbox.awaiting_initial_state = true;
         let chosen = Some(BTreeSet::from(["hep-ex".to_owned()]));
         inbox.apply_filter(chosen.clone());
-        inbox.set_sources(Sources::OpenAlex);
+        inbox.set_sources(Sources::OPEN_ALEX);
         assert_eq!(inbox.view.subjects, None);
 
-        inbox.set_sources(Sources::Arxiv);
+        inbox.set_sources(Sources::ARXIV);
         assert_eq!(inbox.view.subjects, chosen);
         let manual = inbox.manual_refresh();
 

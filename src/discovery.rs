@@ -4,7 +4,9 @@ pub use citations::{
     CitationRow,
 };
 mod query;
+mod repository;
 mod sources;
+pub use repository::Repository;
 
 pub(crate) use sources::Sources;
 
@@ -22,13 +24,38 @@ pub enum Provider {
     Arxiv,
     OpenAlex,
     EuropePmc,
+    Repository(Repository),
     Doaj,
 }
 
 impl Provider {
+    pub(crate) const ALL: [Self; 4 + Repository::ALL.len()] = [
+        Self::Arxiv,
+        Self::OpenAlex,
+        Self::EuropePmc,
+        Self::Doaj,
+        Self::Repository(Repository::Hal),
+        Self::Repository(Repository::PsyArxiv),
+        Self::Repository(Repository::Osti),
+        Self::Repository(Repository::WorldBank),
+        Self::Repository(Repository::Elife),
+        Self::Repository(Repository::Usgs),
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Arxiv => "arXiv",
+            Self::OpenAlex => "OpenAlex",
+            Self::EuropePmc => "Europe PMC",
+            Self::Doaj => "DOAJ",
+            Self::Repository(repo) => repo.name(),
+        }
+    }
+
     pub fn supports(self, feed: Feed) -> bool {
         match feed {
-            Feed::Recent | Feed::BestMatch => true,
+            Feed::Recent => true,
+            Feed::BestMatch => self != Self::Repository(Repository::Usgs),
             Feed::MostCited => matches!(self, Self::OpenAlex | Self::EuropePmc),
             Feed::Hot | Feed::Popular => self == Self::Arxiv,
         }
@@ -54,6 +81,7 @@ pub enum Route {
     OpenAlex(Option<OpenAlexFilter>),
     Doaj(Option<&'static str>),
     EuropePmc(Option<&'static str>),
+    Repository(Repository, Option<&'static str>),
 }
 
 impl Route {
@@ -67,6 +95,7 @@ impl Route {
             Self::OpenAlex(_) => Provider::OpenAlex,
             Self::Doaj(_) => Provider::Doaj,
             Self::EuropePmc(_) => Provider::EuropePmc,
+            Self::Repository(repo, _) => Provider::Repository(repo),
         }
     }
 }
@@ -154,8 +183,9 @@ impl Client {
         let previous = self.sources.replace(sources);
         self.arxiv.set_enabled(sources.allows(Provider::Arxiv));
 
-        if [Provider::OpenAlex, Provider::EuropePmc, Provider::Doaj]
+        if Provider::ALL
             .into_iter()
+            .filter(|source| source.verifies_pdfs())
             .any(|source| previous.allows(source) && !sources.allows(source))
             && let Some(client) = &self.openalex
         {
@@ -170,13 +200,8 @@ impl Client {
 
     pub fn submit_arrivals(&self, request: ArrivalRequest) -> Result<(), DiscoveryError> {
         if !self.sources.get().allows(request.filter.provider()) {
-            let message = match request.filter.provider() {
-                Provider::OpenAlex => "OpenAlex is disabled",
-                Provider::Doaj => "DOAJ is disabled",
-                Provider::EuropePmc => "Europe PMC is disabled",
-                Provider::Arxiv => "arXiv is disabled",
-            };
-            return Err(message.into());
+            let name = request.filter.provider().name();
+            return Err(DiscoveryError::Failed(format!("{name} is disabled")));
         }
 
         self.openalex

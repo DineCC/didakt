@@ -58,7 +58,11 @@ impl Record<'_> {
 
     fn locator(&self) -> String {
         if self.kind == Kind::Preprint {
-            return format!("arXiv. {}", self.id.source_url());
+            return format!(
+                "{}. {}",
+                self.id.provider().expect("preprint source").name(),
+                self.id.source_url()
+            );
         }
 
         self.doi.as_ref().map_or_else(
@@ -88,6 +92,9 @@ impl Record<'_> {
             let mut source = Vec::new();
             if let Some(venue) = &self.venue {
                 source.push(venue.clone());
+            }
+            if let Some(number) = &self.report_number {
+                source.push(number.clone());
             }
             let mut volume = self.volume.clone().unwrap_or_default();
             if let Some(issue) = &self.issue {
@@ -121,7 +128,11 @@ impl Record<'_> {
         }
 
         if self.kind == Kind::Preprint {
-            parts.push(format!("arXiv:{}", self.id));
+            if self.id.version().is_some() {
+                parts.push(format!("arXiv:{}", self.id));
+            } else {
+                parts.push(self.locator());
+            }
         } else {
             if let Some(venue) = &self.venue {
                 if self.kind == Kind::Proceedings {
@@ -132,6 +143,9 @@ impl Record<'_> {
             }
             if let Some(volume) = &self.volume {
                 parts.push(format!("vol. {volume}"));
+            }
+            if let Some(number) = &self.report_number {
+                parts.push(format!("Rep. {number}"));
             }
             if let Some(issue) = &self.issue {
                 parts.push(format!("no. {issue}"));
@@ -173,6 +187,9 @@ impl Record<'_> {
 
         if self.kind != Kind::Preprint {
             let mut source = self.venue.clone().unwrap_or_default();
+            if let Some(number) = &self.report_number {
+                source.push_str(&format!(" {number}"));
+            }
             if let Some(volume) = &self.volume {
                 source.push_str(&format!(" {volume}"));
             }
