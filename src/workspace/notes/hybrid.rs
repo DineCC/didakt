@@ -212,7 +212,15 @@ impl Hybrid {
         let DataCursor(source_line, column) = widget.cursor();
         let active = source_line - self.first_line;
         let source = &widget.lines()[source_line];
-        let selecting = selection.is_some() || widget.selection_range().is_some();
+
+        // Project Standard and Vim selections through the same source rows. The
+        // per-line editor only knows the caret row of a multiline selection.
+        let standard = widget
+            .selection_range()
+            .filter(|(start, end)| start != end)
+            .map(|(start, end)| Selection::Characters(start.into()..end.into()));
+        let selection = selection.or(standard.as_ref());
+        let selecting = selection.is_some();
         let labels = if selecting {
             &[][..]
         } else {
@@ -240,7 +248,7 @@ impl Hybrid {
         raw.move_cursor(CursorMove::Bottom);
         raw.move_cursor(CursorMove::End);
         let raw_height = raw.screen_cursor().row + 1;
-        copy_line_selection(widget, &mut raw, source_line, column);
+        move_to_column(&mut raw, column);
 
         let mut selected = self.selected_source(widget, active, selection, &mut scratch);
         let starts = self.row_starts(active, raw_height, &selected);
@@ -259,17 +267,33 @@ impl Hybrid {
             if index == active {
                 cursor.draw(frame, line_area, &mut raw);
                 draw_active_links(frame, line_area, &raw, &links, &mut self.link_hits);
-                if vim {
-                    gutter::highlight(frame, line_area, &raw, true, selection, source);
+                if vim || selecting {
+                    gutter::highlight(
+                        frame,
+                        line_area,
+                        &raw,
+                        vim,
+                        selection,
+                        source,
+                        &line.source_styles,
+                    );
                 }
-            } else if let Some(line) = selected.get_mut(&index) {
+            } else if let Some(raw) = selected.get_mut(&index) {
                 // A clipped first line should show its tail. Other selected lines
                 // start at the top, including a partially visible final line.
                 if skipped == 0 {
-                    line.move_cursor(CursorMove::Head);
+                    raw.move_cursor(CursorMove::Head);
                 }
-                draw_editor(frame, line_area, line, false);
-                gutter::highlight(frame, line_area, line, false, selection, source);
+                draw_editor(frame, line_area, raw, false);
+                gutter::highlight(
+                    frame,
+                    line_area,
+                    raw,
+                    false,
+                    selection,
+                    source,
+                    &line.source_styles,
+                );
             } else {
                 for ((row, links), y) in line.rows.iter().skip(skipped).zip(y..line_area.bottom()) {
                     let bounds = Rect::new(area.x, y, area.width, 1);
@@ -367,7 +391,7 @@ impl Hybrid {
         self.width = width;
     }
 
-    // Reveal the Markdown source inside a Visual range. The cache already
+    // Reveal the Markdown source inside a selected range. The cache already
     // bounds this projection to a few pages even for a whole-document selection.
     fn selected_source(
         &self,
@@ -534,25 +558,6 @@ fn draw_active_links(
             }
         }
     }
-}
-
-fn copy_line_selection(
-    widget: &TextArea<'_>,
-    raw: &mut TextArea<'_>,
-    active: usize,
-    column: usize,
-) {
-    if let Some((start, end)) = widget.selection_range() {
-        let anchor = if end == (active, column) { start } else { end };
-        if anchor.0 < active {
-            raw.move_cursor(CursorMove::Head);
-        } else if anchor.0 == active {
-            raw.move_cursor(CursorMove::Jump(0, anchor.1 as u16));
-        }
-        raw.start_selection();
-    }
-
-    move_to_column(raw, column);
 }
 
 fn wrapped_target(raw: &mut TextArea<'_>, column: usize, movement: CursorMove) -> Option<u16> {
@@ -820,6 +825,144 @@ mod tests {
     }
 
     #[test]
+    fn standard_selection_shows_the_full_range_and_restores_markdown() {
+        let mut widget = editor_widget("start\n**middle**\nfinish");
+        let mut hybrid = Hybrid::default();
+        let first = (0, 2);
+        let last = (2, 3);
+
+        for (anchor, head) in [(first, last), (last, first)] {
+            widget.move_cursor(CursorMove::Jump(anchor.0, anchor.1));
+            let original = render(&mut hybrid, &widget, (17, 4), Hidden, None);
+            widget.start_selection();
+            widget.move_cursor(CursorMove::Jump(head.0, head.1));
+
+            let selected = render(&mut hybrid, &widget, (17, 4), Hidden, None);
+            let fill = selected[(3, 0)].bg;
+            assert_ne!(fill, selected[(1, 0)].bg);
+            assert_ne!(fill, theme::FOCUS);
+            assert_eq!(selected[(0, 1)].symbol(), "*");
+            assert_eq!(selected[(0, 1)].bg, fill);
+            assert_eq!(selected[(9, 1)].bg, fill);
+            assert_eq!(selected[(2, 2)].bg, fill);
+            assert_ne!(selected[(4, 2)].bg, fill);
+            let caret = if head == first {
+                theme::LAVENDER
+            } else {
+                theme::FOCUS
+            };
+            assert_eq!(selected[(head.1, head.0)].bg, caret);
+
+            widget.cancel_selection();
+            widget.move_cursor(CursorMove::Jump(anchor.0, anchor.1));
+            assert_eq!(
+                render(&mut hybrid, &widget, (17, 4), Hidden, None),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn selected_source_keeps_markdown_styles_after_a_wide_character() {
+        use ratatui::style::Modifier;
+
+        let source = "## Title\n界 **bold** [link](https://example.test)\n`code`\nend";
+        let mut widget = editor_widget(source);
+        widget.start_selection();
+        widget.move_cursor(CursorMove::Bottom);
+        let mut hybrid = Hybrid::default();
+        let selected = render(&mut hybrid, &widget, (48, 5), Hidden, None);
+
+        assert_eq!(selected[(3, 0)].fg, theme::ACCENT);
+        assert_eq!(selected[(5, 1)].symbol(), "b");
+        assert!(selected[(5, 1)].modifier.contains(Modifier::BOLD));
+        let link = &selected[(13, 1)];
+        assert_eq!(link.fg, theme::ACCENT);
+        assert!(link.modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(selected[(1, 2)].fg, theme::TEAL);
+        assert_eq!(selected[(1, 2)].bg, theme::TEXT_SELECTION);
+        assert_eq!(widget.lines().join("\n"), source);
+    }
+
+    #[test]
+    fn standard_selection_after_a_combining_mark_matches_the_next_edit() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut widget = editor_widget("e\u{301}fox");
+        widget.move_cursor(CursorMove::Jump(0, 2));
+        widget.input(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+
+        let mut hybrid = Hybrid::default();
+        let selected = render(&mut hybrid, &widget, (8, 2), Hidden, None);
+        assert_eq!(selected[(1, 0)].symbol(), "f");
+        assert_eq!(selected[(1, 0)].bg, theme::TEXT_SELECTION);
+        assert_ne!(selected[(0, 0)].bg, theme::TEXT_SELECTION);
+
+        widget.insert_char('X');
+        assert_eq!(widget.lines(), &["e\u{301}Xox"]);
+    }
+
+    #[test]
+    fn selection_after_a_joined_emoji_matches_replacement_in_both_directions() {
+        use ratatui::style::Modifier;
+
+        for (start, direction) in [(3, CursorMove::Forward), (4, CursorMove::Back)] {
+            let mut widget = editor_widget("👩‍🔬fox");
+            widget.move_cursor(CursorMove::Jump(0, start));
+            widget.start_selection();
+            widget.move_cursor(direction);
+
+            let mut hybrid = Hybrid::default();
+            let mut selected = render(&mut hybrid, &widget, (24, 2), Hidden, None);
+            assert_eq!(selected[(2, 0)].symbol(), "f");
+            assert_ne!(selected[(4, 0)].bg, theme::TEXT_SELECTION);
+
+            theme::apply_monochrome(&mut selected);
+            let highlight = selected[(2, 0)].modifier;
+            assert!(highlight.contains(Modifier::REVERSED | Modifier::UNDERLINED));
+            assert_ne!(highlight, selected[(3, 0)].modifier);
+
+            widget.insert_char('X');
+            assert_eq!(widget.lines(), &["👩‍🔬Xox"]);
+        }
+    }
+
+    #[test]
+    fn selection_at_a_word_wrap_does_not_mark_the_previous_rows_padding() {
+        let mut widget = editor_widget("one hello");
+        widget.move_cursor(CursorMove::Jump(0, 4));
+        widget.start_selection();
+        widget.move_cursor(CursorMove::Forward);
+
+        let mut hybrid = Hybrid::default();
+        let selected = render(&mut hybrid, &widget, (6, 3), Hidden, None);
+        assert_eq!(selected[(0, 1)].symbol(), "h");
+        assert_eq!(selected[(0, 1)].bg, theme::TEXT_SELECTION);
+        for x in 4..6 {
+            assert_ne!(selected[(x, 0)].bg, theme::TEXT_SELECTION);
+        }
+    }
+
+    #[test]
+    fn reverse_selection_is_visible_even_when_only_the_cursor_cell_is_selected() {
+        let mut widget = editor_widget("notes");
+        let mut hybrid = Hybrid::default();
+        widget.move_cursor(CursorMove::Jump(0, 1));
+        let ordinary = render(&mut hybrid, &widget, (12, 2), Hidden, None);
+
+        widget.move_cursor(CursorMove::Forward);
+        widget.start_selection();
+        widget.move_cursor(CursorMove::Back);
+        let selected = render(&mut hybrid, &widget, (12, 2), Hidden, None);
+
+        assert_ne!(selected[(1, 0)], ordinary[(1, 0)]);
+        assert_eq!(selected[(0, 0)], ordinary[(0, 0)]);
+        assert_eq!(selected[(2, 0)], ordinary[(2, 0)]);
+        widget.insert_char('X');
+        assert_eq!(widget.lines(), &["nXtes"]);
+    }
+
+    #[test]
     fn visual_block_uses_source_columns_across_wide_glyphs_and_wraps() {
         let mut widget = editor_widget("abc界efghij\nabcdefghij");
         widget.move_cursor(CursorMove::Jump(1, 6));
@@ -827,14 +970,14 @@ mod tests {
             rows: 0..2,
             columns: 3..7,
         };
-        let selected = theme::selected_control(theme::TEXT).bg.unwrap();
+        let selected = theme::TEXT_SELECTION;
         let mut hybrid = Hybrid::default();
         let buffer = render(&mut hybrid, &widget, (8, 5), Vim, Some(&selection));
 
         let highlighted: String = buffer
             .content()
             .iter()
-            .filter(|cell| cell.bg == selected || cell.bg == theme::FOCUS)
+            .filter(|cell| cell.bg == selected || cell.bg == theme::LAVENDER)
             .map(|cell| cell.symbol().trim())
             .collect();
         assert_eq!(highlighted, "界efgdefg");
@@ -846,14 +989,14 @@ mod tests {
         widget.move_cursor(CursorMove::Jump(1, 1));
         let mut hybrid = Hybrid::default();
         let range = Selection::Characters(DataCursor(0, 2)..DataCursor(1, 2));
-        let selected = theme::selected_control(theme::TEXT).bg.unwrap();
+        let selected = theme::TEXT_SELECTION;
 
         let buffer = render(&mut hybrid, &widget, (20, 4), Vim, Some(&range));
         assert_eq!(buffer[(2, 0)].symbol(), "*");
         assert_ne!(buffer[(3, 0)].bg, selected);
         assert_eq!(buffer[(4, 0)].bg, selected);
         assert_eq!(buffer[(2, 1)].bg, selected);
-        assert_eq!(buffer[(3, 1)].bg, theme::FOCUS);
+        assert_eq!(buffer[(3, 1)].bg, theme::LAVENDER);
         assert_eq!(buffer[(4, 1)].bg, theme::ELEVATED);
         assert_eq!(buffer[(2, 2)].symbol(), "l");
 

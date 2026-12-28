@@ -54,13 +54,17 @@ pub const ERROR: Color = TEXO.error;
 pub(crate) const SCROLLBAR: Color = Color::Indexed(4);
 pub(crate) const MENU: Color = Color::Indexed(5);
 pub(crate) const PICKER_SELECTION: Color = Color::Indexed(13);
+pub(crate) const TEXT_SELECTION: Color = Color::Indexed(14);
 pub const PANEL_PADDING: u16 = 2;
 pub(crate) const LIST_POINTER: &str = "❯";
 
 pub fn apply_monochrome(buffer: &mut Buffer) {
     for cell in &mut buffer.content {
         // Preserve the caret and focused controls before discarding their colors.
-        if matches!(cell.bg, FOCUS | FOCUS_TINT | PRIMARY_ACTION | ERROR | TEXT) {
+        if matches!(cell.bg, TEXT_SELECTION | LAVENDER) {
+            cell.modifier
+                .insert(Modifier::REVERSED | Modifier::UNDERLINED);
+        } else if matches!(cell.bg, FOCUS | FOCUS_TINT | PRIMARY_ACTION | ERROR | TEXT) {
             cell.modifier.insert(Modifier::REVERSED);
         } else if matches!(cell.bg, SELECTION | PICKER_SELECTION) {
             // Some terminals use the same font weight for plain and bold text.
@@ -80,6 +84,16 @@ pub fn apply_monochrome(buffer: &mut Buffer) {
 
 pub fn text() -> Style {
     Style::default().fg(TEXT).bg(BACKGROUND)
+}
+
+pub(crate) fn text_selection() -> Style {
+    // Apply over the existing Markdown, including its ink and emphasis.
+    Style::new().bg(TEXT_SELECTION)
+}
+
+pub(crate) fn field_selection() -> Style {
+    // A search field can already have a tinted background.
+    text_selection().underlined()
 }
 
 pub(crate) fn copy_confirmation(available: usize) -> Span<'static> {
@@ -280,6 +294,24 @@ mod tests {
         layout::Rect,
         widgets::{Paragraph, Widget},
     };
+
+    #[test]
+    fn monochrome_keeps_selected_text_visible_without_erasing_emphasis() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
+        buffer[(0, 0)].set_symbol("a").set_style(text().italic());
+        buffer.set_style(buffer.area, text_selection());
+
+        apply_monochrome(&mut buffer);
+
+        assert_eq!(
+            buffer[(0, 0)].modifier,
+            Modifier::ITALIC | Modifier::REVERSED | Modifier::UNDERLINED
+        );
+        assert_eq!(
+            buffer[(1, 0)].modifier,
+            Modifier::REVERSED | Modifier::UNDERLINED
+        );
+    }
 
     #[test]
     fn monochrome_keeps_the_caret_distinct_from_the_selection_and_plain_text() {
