@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, BufReader},
     num::{NonZeroU32, NonZeroUsize},
     ops::Range,
@@ -43,7 +43,7 @@ pub(crate) struct PdfRevision {
 
 impl PdfRevision {
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
-        let metadata = fs::metadata(path)?;
+        let metadata = crate::pdf::regular_file_metadata(path)?;
 
         Ok(Self {
             modified: metadata.modified()?,
@@ -270,7 +270,7 @@ fn page_raster(
 }
 
 fn read_cached_image(path: &Path, revision: PdfRevision) -> Option<DynamicImage> {
-    let file = File::open(path).ok()?;
+    let file = crate::pdf::open_pdf_file(path).ok()?;
     if file.metadata().ok()?.modified().ok()? != revision.modified {
         return None;
     }
@@ -304,7 +304,7 @@ fn write_cached_image(
 
     // Stamp the source revision, so a repair racing publication cannot give an old image a fresh timestamp.
     staged.as_file().set_modified(revision.modified)?;
-    if PdfRevision::read(pdf)? == revision {
+    if crate::pdf::can_refresh_sidecar(path)? && PdfRevision::read(pdf)? == revision {
         staged.persist(path)?;
     }
 
@@ -486,6 +486,39 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let cached = cached_raster(&pdf, &cover, revision, &cancelled).unwrap();
         assert_eq!(cached, image);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thumbnail_reads_skip_linked_pipes() {
+        let source = NamedTempFile::new().unwrap();
+        let revision = PdfRevision::read(source.path()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let cover = directory.path().join("cover.png");
+
+        crate::pdf::check_linked_pipe(cover.clone(), move || {
+            assert!(PdfRevision::read(&cover).is_err());
+            assert!(read_cached_image(&cover, revision).is_none());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebuilding_a_thumbnail_does_not_detach_a_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let pdf = directory.path().join("paper.pdf");
+        let cover = directory.path().join("cover.png");
+        let original = directory.path().join("local.png");
+        fs::write(&pdf, b"fixture").unwrap();
+        fs::write(&original, b"local image").unwrap();
+        std::os::unix::fs::symlink(&original, &cover).unwrap();
+
+        let revision = PdfRevision::read(&pdf).unwrap();
+        let image = DynamicImage::new_rgb8(12, 16);
+        write_cached_image(&cover, &image, &pdf, revision).unwrap();
+
+        assert_eq!(fs::read_link(cover).unwrap(), original);
+        assert_eq!(fs::read(original).unwrap(), b"local image");
     }
 
     #[test]
