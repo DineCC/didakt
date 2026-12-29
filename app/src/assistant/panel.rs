@@ -771,10 +771,23 @@ fn completed_answer_rows(
                 citations::append_links(&mut rows, links, &previous, width, false);
             }
 
-            append_completed_markdown(&mut rows, passage, width, view, wraps);
+            let list = match view {
+                AnswerView::Chat => citations::matching_list(passage, &pages),
+                AnswerView::Findings => None,
+            };
+            let prose = list.map_or(passage, |(prose, _)| prose);
+            let first_row = rows.len();
+            append_completed_markdown(&mut rows, prose, width, view, wraps);
+
             if view == AnswerView::Findings {
                 let style = Style::new().fg(theme::REFERENCE_TEXT);
                 rows.extend(styled_plain_rows(content, width, style));
+            } else if let Some((_, punctuation)) = list {
+                if rows.len() == first_row {
+                    rows.push(Line::default());
+                }
+
+                citations::append_page_list(&mut rows, links, &pages, punctuation, width, wraps);
             } else if placement.inline {
                 citations::append_links(&mut rows, links, &pages, width, true);
             } else {

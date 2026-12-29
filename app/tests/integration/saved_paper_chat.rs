@@ -200,6 +200,57 @@ fn saving_after_an_answer_restores_markdown_and_references_offline_after_restart
 }
 
 #[test]
+fn saved_chat_shows_each_supporting_page_once_and_opens_it_on_click() {
+    let profile = TestProfile::new();
+    let paper = profile.notebook_paper();
+    profile.save_record(&paper);
+
+    let turn = CompletedTurn {
+        question: "How are the tracks edited?".into(),
+        answer: concat!(
+            "They read source motion and write edited target tracks as code [2, 4, 6].\n",
+            "[PDF p. 2] [PDF p. 4] [PDF p. 6]"
+        )
+        .into(),
+        cited_pages: vec![2, 4, 6],
+    };
+    profile.storage().checkpoint(&paper.id, &[turn]).unwrap();
+
+    let mut workspace = profile.offline_workspace();
+    open(&mut workspace, &paper);
+    focus_chat(&mut workspace);
+    wait_for_screen(&mut workspace, "[2, 4, 6].");
+
+    let area = Rect::new(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+    for (page, suffix) in [(2, "2, 4, 6]."), (4, "4, 6]."), (6, "6].")] {
+        let screen = render(&workspace);
+        assert_eq!(screen.matches("[2, 4, 6].").count(), 1);
+        assert!(!screen.contains("[p. "), "{screen}");
+
+        let (column, row) = citation_location(&screen, suffix);
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            let event = MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            workspace.handle_mouse(event, area);
+        }
+
+        assert_eq!(workspace.active_document().unwrap().2.page, page);
+    }
+
+    prefix(&mut workspace, 'f');
+    press(&mut workspace, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut workspace, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(workspace.active_document().unwrap().2.page, 4);
+}
+
+#[test]
 fn saved_chat_citations_follow_physical_pages_without_losing_the_draft_or_scroll() {
     let profile = TestProfile::new();
     let paper = profile.paper(1);
@@ -241,10 +292,13 @@ fn saved_chat_citations_follow_physical_pages_without_losing_the_draft_or_scroll
     workspace.record_pdf_presentation();
     let jumped = render(&workspace);
     assert!(jumped.contains("› Draft"), "{jumped}");
-    assert_eq!(citation_location(&jumped), citation_location(&focused));
+    assert_eq!(
+        citation_location(&jumped, "[p. 1]"),
+        citation_location(&focused, "[p. 1]")
+    );
     assert!(requests.try_recv().is_err());
 
-    let (column, row) = citation_location(&jumped);
+    let (column, row) = citation_location(&jumped, "[p. 1]");
     let screen = Rect::new(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
     let click = MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -274,7 +328,10 @@ fn saved_chat_citations_follow_physical_pages_without_losing_the_draft_or_scroll
     super::pdf_screen::wait_for_page(&mut workspace, SCREEN_WIDTH, SCREEN_HEIGHT, "1/3");
 
     workspace.record_pdf_presentation();
-    assert_eq!(citation_location(&render(&workspace)), (column, row));
+    assert_eq!(
+        citation_location(&render(&workspace), "[p. 1]"),
+        (column, row)
+    );
 
     prefix(&mut workspace, 'f');
     press(&mut workspace, KeyCode::Esc, KeyModifiers::NONE);
@@ -292,17 +349,17 @@ fn saved_chat_citations_follow_physical_pages_without_losing_the_draft_or_scroll
     assert_eq!(profile.storage().load(&paper.id).unwrap(), [turn]);
 }
 
-fn citation_location(screen: &str) -> (u16, u16) {
+fn citation_location(screen: &str, label: &str) -> (u16, u16) {
     screen
         .lines()
         .enumerate()
         .find_map(|(row, line)| {
-            let (before, _) = line.split_once("[p. 1]")?;
+            let (before, _) = line.split_once(label)?;
             // TestBackend encloses each rendered row in quotes.
             let column = Line::raw(before.trim_start_matches('"')).width();
             Some((column as u16, row as u16))
         })
-        .expect("first citation is visible")
+        .expect("citation is visible")
 }
 
 #[test]

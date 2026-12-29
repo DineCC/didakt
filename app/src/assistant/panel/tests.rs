@@ -434,6 +434,66 @@ fn math_waits_for_the_full_length_of_each_delimiter() {
 }
 
 #[test]
+fn matching_page_lists_preserve_literal_values_and_wrap_with_one_link_per_number() {
+    for passage in [
+        "They write edited tracks as code [2, 4, 6].",
+        "The algorithm keeps channels [2, 4, 6].",
+        "It writes the lab result as text [2, 4, 6].",
+        "[2, 4, 6]",
+    ] {
+        let turn = Turn {
+            question: "What did the instrument record?".into(),
+            answer: format!("{passage}\n[PDF p. 2] [PDF p. 4] [PDF p. 6]"),
+            cited_pages: vec![2, 4, 6],
+        };
+
+        for width in [7, 16, 80] {
+            let mut links = Vec::new();
+            let mut wraps = SoftWraps::default();
+            let rows = layout_reply(Reply::Complete(&turn), width, &mut links, &mut wraps);
+            let mut text = String::new();
+            for (index, row) in rows.iter().enumerate() {
+                if let Some(wrap) = wraps.get(&index) {
+                    text.push_str(&wrap.gap);
+                }
+                text.push_str(&contents(row));
+                assert!(row.width() <= width);
+            }
+
+            assert_eq!(text, passage);
+            assert_eq!(links.len(), 3);
+            let labels: Vec<_> = rows
+                .iter()
+                .flat_map(|row| &row.spans)
+                .filter(|span| span.style == citations::link_style())
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert_eq!(labels, ["2", "4", "6"]);
+        }
+    }
+}
+
+#[test]
+fn only_bare_lists_matching_the_validated_passage_become_links() {
+    let pages = citations::validated_pages("[PDF p. 2] [PDF p. 4] [PDF p. 6]", &[2, 4, 6]).unwrap();
+    for passage in [
+        "Other pages [2, 6, 4].",
+        "Other pages [2, 4].",
+        "Other pages [2, 4, 7].",
+        "Other pages [2, 4, 6] are missing.",
+        "Read [2, 4, 6](https://example.org).",
+        "Use `[2, 4, 6]`.",
+        "~~~text\nIndices [2, 4, 6].",
+        "    Indices [2, 4, 6].",
+    ] {
+        assert!(
+            citations::matching_list(passage, &pages).is_none(),
+            "{passage}"
+        );
+    }
+}
+
+#[test]
 fn citation_stays_outside_an_unclosed_fence() {
     let source = "## Details\n\n```text\n**literal**\n[PDF p. 2] [PDF p. 3]\n\nEvidence limit\nOnly two excerpts.";
     let turn = Turn {

@@ -12,6 +12,7 @@ use ratatui::{
 };
 
 use super::Assistant;
+use crate::markdown::{Continuation, SoftWraps};
 use crate::theme;
 
 const PDF_CITATION_PREFIX: &str = "[PDF p. ";
@@ -113,6 +114,96 @@ pub(super) fn link_style() -> Style {
     Style::new().fg(theme::REFERENCE_TEXT).underlined()
 }
 
+// Only the validated passage row supplies destinations. A matching list may
+// also be data, so keep every digit and the sentence punctuation in place.
+pub(super) fn matching_list<'a>(
+    passage: &'a str,
+    pages: &[NonZeroUsize],
+) -> Option<(&'a str, &'a str)> {
+    if pages.len() < 2 {
+        return None;
+    }
+
+    let body = passage.trim_end_matches(['.', '!', '?']);
+    let punctuation = &passage[body.len()..];
+    let (prefix, numbers) = body.strip_suffix(']')?.rsplit_once('[')?;
+    let prose = if prefix.trim().is_empty() {
+        ""
+    } else {
+        prefix.strip_suffix(' ')?
+    };
+
+    let expected = pages.iter().map(ToString::to_string);
+    if numbers.split(", ").ne(expected) {
+        return None;
+    }
+
+    // Leave Markdown links, quoted material and code to their own renderers.
+    for event in Parser::new_ext(passage, Options::ENABLE_TABLES) {
+        match event {
+            Event::Start(Tag::Paragraph) | Event::End(TagEnd::Paragraph) => {}
+            Event::Text(_) | Event::SoftBreak => {}
+            _ => return None,
+        }
+    }
+
+    Some((prose, punctuation))
+}
+
+pub(super) fn append_page_list(
+    rows: &mut Vec<Line<'static>>,
+    links: &mut Vec<Link>,
+    pages: &[NonZeroUsize],
+    punctuation: &str,
+    width: usize,
+    wraps: &mut SoftWraps,
+) {
+    for (index, page) in pages.iter().enumerate() {
+        let number = page.to_string();
+        let opening = if index == 0 { "[" } else { "" };
+        let closing = if index + 1 == pages.len() {
+            format!("]{punctuation}")
+        } else {
+            ",".to_owned()
+        };
+
+        let item_width = opening.len() + number.len() + closing.len();
+        let line = rows.last_mut().unwrap();
+        if line.width() + 1 + item_width > width && line.width() > 0 {
+            let continuation = Continuation {
+                gap: " ".to_owned(),
+                indent: 0,
+            };
+            wraps.insert(rows.len(), continuation);
+            rows.push(Line::default());
+        } else if line.width() > 0 {
+            line.push_span(" ");
+        }
+
+        let row = rows.len() - 1;
+        let line = &mut rows[row];
+        line.push_span(opening);
+        push_link(line, row, links, *page, number);
+        line.push_span(closing);
+    }
+}
+
+fn push_link(
+    line: &mut Line<'static>,
+    row: usize,
+    links: &mut Vec<Link>,
+    page: NonZeroUsize,
+    label: String,
+) {
+    links.push(Link {
+        page,
+        row,
+        column: line.width(),
+        width: label.len(),
+    });
+    line.push_span(Span::styled(label, link_style()));
+}
+
 pub(super) fn append_links(
     rows: &mut Vec<Line<'static>>,
     links: &mut Vec<Link>,
@@ -120,7 +211,6 @@ pub(super) fn append_links(
     width: usize,
     inline: bool,
 ) {
-    let style = link_style();
     if !inline || rows.is_empty() {
         rows.push(Line::default());
     }
@@ -137,14 +227,7 @@ pub(super) fn append_links(
         }
 
         let row = rows.len() - 1;
-        let line = &mut rows[row];
-        links.push(Link {
-            page: *page,
-            row,
-            column: line.width(),
-            width: label.len(),
-        });
-        line.push_span(Span::styled(label, style));
+        push_link(&mut rows[row], row, links, *page, label);
     }
 }
 
