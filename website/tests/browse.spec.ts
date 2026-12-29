@@ -152,6 +152,50 @@ test('cancel returns to the old row and feed sort follows the applied search', a
     await expect(search).toHaveValue('crow');
 });
 
+test('suggested questions search the bundled papers and leave the query editable', async ({ page }) => {
+    await page.keyboard.press('Tab');
+    const search = page.getByRole('textbox', { name: 'Search papers' });
+    await page.keyboard.press('Enter');
+    await expect(search).toBeFocused();
+    await search.press('Escape');
+
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await expect(search).toHaveValue('crows tool use');
+    await expect(page.locator('.open-paper').first()).toContainText(/crows/i);
+    await page.keyboard.press('x');
+
+    await button(page, 'Spatial memory').click();
+    await expect(search).toHaveValue('spatial memory');
+    await expect(page.locator('.open-paper').first()).toBeVisible();
+    await page.keyboard.press('x');
+
+    await button(page, 'Star clusters').click();
+    await expect(search).toHaveValue('star clusters');
+    await expect(page.locator('.open-paper').first()).toBeVisible();
+});
+
+test('recent papers prefill an editable search and submitted terms stay in the session', async ({ page }) => {
+    await page.keyboard.press('Tab');
+    await button(page, 'r Find a recent paper…').click();
+    const dialog = page.getByRole('dialog');
+    const first = dialog.locator('.options button').first();
+    const title = await first.innerText();
+    await first.click();
+
+    const search = page.getByRole('textbox', { name: 'Search papers' });
+    await expect(search).toBeFocused();
+    await expect(search).toHaveValue(title);
+    await expect(page.locator('.open-paper')).toHaveCount(0);
+    await search.fill('Logan');
+    await search.press('Enter');
+    await expect(page.locator('.open-paper')).toHaveCount(1);
+    await page.keyboard.press('x');
+    await expect(page.getByText('Recent searches')).toBeVisible();
+    await button(page, 'Logan').click();
+    await expect(search).toHaveValue('Logan');
+});
+
 test('DOAJ includes sample papers for a mapped subject', async ({ page }) => {
     await page.keyboard.press('u');
     await selectOnlyProvider(page.getByRole('dialog'), 'DOAJ');
