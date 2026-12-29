@@ -49,13 +49,13 @@ impl Preference {
             Self::AutoCopy => Control::Row(Self::PdfFit),
             Self::PdfFit => Control::Row(Self::ChatLevel),
             Self::ChatLevel => Control::Row(Self::Theme),
-            Self::Theme => Control::Cancel,
+            Self::Theme => Control::Row(Self::Theme),
         }
     }
 
     pub(super) fn previous(self) -> Control {
         match self {
-            Self::InputMode => Control::General,
+            Self::InputMode => Control::Row(Self::InputMode),
             Self::AutoCopy => Control::Row(Self::InputMode),
             Self::PdfFit => Control::Row(Self::AutoCopy),
             Self::ChatLevel => Control::Row(Self::PdfFit),
@@ -95,6 +95,30 @@ fn stepper(area: Rect, label: &str) -> Vec<(Rect, String, bool)> {
 }
 
 impl SettingsDialog {
+    // Directional keys stop at the ends. Enter still cycles the current choice.
+    pub(super) fn step_choice(&mut self, preference: Preference, right: bool) {
+        let draft = &mut self.draft;
+        match preference {
+            Preference::InputMode => {
+                draft.input_mode = if right {
+                    EditorInputMode::Vim
+                } else {
+                    EditorInputMode::Standard
+                };
+            }
+            Preference::AutoCopy => draft.auto_copy = !right,
+            Preference::PdfFit => draft.pdf_fit = if right { PdfFit::Page } else { PdfFit::Width },
+            Preference::ChatLevel => {
+                let levels = super::ExplanationLevel::ALL;
+                let edge = if right { levels.last() } else { levels.first() };
+                if edge != Some(&draft.chat_level) {
+                    draft.chat_level = draft.chat_level.step(right);
+                }
+            }
+            Preference::Theme => {}
+        }
+    }
+
     pub(super) fn change(&mut self, preference: Preference, forward: bool) {
         self.general_scroll.get_mut().reveal_selection();
         let draft = &mut self.draft;
@@ -199,7 +223,7 @@ impl SettingsDialog {
         let body = rows.body(content);
         let selected = match self.focus {
             Control::Row(row) => Some(row as usize),
-            Control::General => Some(0),
+            Control::Sidebar => Some(0),
             _ => None,
         };
         let visible = self.general_scroll.borrow().visible(&rows, selected);
