@@ -16,7 +16,7 @@ use super::{
     text::wrapped_excerpt,
 };
 use crate::{
-    page_graphics::{Thumbnail, ThumbnailRenderer},
+    page_graphics::{IconDimming, Thumbnail, ThumbnailRenderer},
     paper::PaperId,
     theme,
 };
@@ -159,10 +159,12 @@ impl Artwork {
         self.visible = true;
         if self.picture.as_ref().map(|(kind, _)| *kind) != Some(icon) {
             self.retire();
-            let picture = self.renderer.square_icon(ROWS, COLUMNS, |edge| {
-                let art = image::load_from_memory(icon.bytes()).ok()?;
-                Some(art.resize(edge, edge, image::imageops::FilterType::Triangle))
-            });
+            let picture = self
+                .renderer
+                .square_icon(ROWS, COLUMNS, IconDimming::Darken, |edge| {
+                    let art = image::load_from_memory(icon.bytes()).ok()?;
+                    Some(art.resize(edge, edge, image::imageops::FilterType::Triangle))
+                });
             self.picture = picture.map(|image| (icon, image));
         }
 

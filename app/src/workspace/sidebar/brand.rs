@@ -7,7 +7,7 @@ use std::{
 use ratatui::{Frame, layout::Rect, text::Line};
 
 use crate::{
-    page_graphics::{Thumbnail, ThumbnailRenderer},
+    page_graphics::{IconDimming, Thumbnail, ThumbnailRenderer},
     theme::{self, ThemeName},
 };
 
@@ -67,10 +67,11 @@ impl Brand {
             include_bytes!("dark.png")
         };
         const ASPECT: f64 = 494.0 / 115.0;
-        self.renderer.inline_icon(rows, columns, ASPECT, |height| {
-            let logo = image::load_from_memory(bytes).ok()?;
-            Some(logo.resize(u32::MAX, height, image::imageops::FilterType::Lanczos3))
-        })
+        self.renderer
+            .inline_icon(rows, columns, ASPECT, IconDimming::Darken, |height| {
+                let logo = image::load_from_memory(bytes).ok()?;
+                Some(logo.resize(u32::MAX, height, image::imageops::FilterType::Lanczos3))
+            })
     }
 
     pub(in crate::workspace) fn draw_centered(&self, frame: &mut Frame, area: Rect) -> bool {
