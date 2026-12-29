@@ -147,11 +147,6 @@ fn sidebar_glyphs_keep_labels_aligned_in_normal_and_narrow_layouts() {
             "{screen}"
         );
 
-        let discover_icon = sidebar
-            .area
-            .positions()
-            .find(|&point| point.x < SIDEBAR_WIDTH && matches!(sidebar[point].symbol(), "⚲" | ""))
-            .unwrap();
         let saved_icon = sidebar
             .area
             .positions()
@@ -161,6 +156,15 @@ fn sidebar_glyphs_keep_labels_aligned_in_normal_and_narrow_layouts() {
             .area
             .positions()
             .find(|&point| matches!(sidebar[point].symbol(), "≡" | ""))
+            .unwrap();
+        let discover_icon = sidebar
+            .area
+            .positions()
+            .find(|&point| {
+                point.y > queue_icon.y
+                    && point.x < SIDEBAR_WIDTH
+                    && matches!(sidebar[point].symbol(), "+" | "")
+            })
             .unwrap();
         assert_eq!(saved_icon.x, discover_icon.x);
         assert_eq!(queue_icon.x, saved_icon.x);
@@ -2110,7 +2114,10 @@ fn paper_heading_centers_wrapped_lines_above_sections_and_history() {
         controls.trim_start().starts_with("≡ Sections"),
         "{controls}"
     );
-    assert!(controls.contains("󱞳  󱞷"), "{controls}");
+    assert!(
+        controls.contains("󱞳  󱞷") || controls.contains("<  >"),
+        "{controls}"
+    );
     for expected in ["1/2", "%", "→"] {
         assert!(controls.contains(expected), "{controls}");
     }

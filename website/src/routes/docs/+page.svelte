@@ -27,7 +27,11 @@
             url: 'https://github.com/microsoft/terminal',
             version: '1.22.10352.0',
             protocol: sixel
-        }
+        },
+        { name: 'Rio', url: 'https://rioterm.com/', protocol: kitty },
+        { name: 'foot', url: 'https://codeberg.org/dnkl/foot', protocol: sixel },
+        { name: 'mlterm', url: 'https://mlterm.sourceforge.net/', protocol: sixel },
+        { name: 'Konsole', url: 'https://apps.kde.org/konsole/', protocol: sixel, support: 'Limited' }
     ];
 
     const chapters = [
@@ -127,13 +131,15 @@
                                 {terminal.protocol.name}
                             </a>
                         </td>
-                        <td>Built-in</td>
+                        <td class={{ limited: terminal.support === 'Limited' }}>
+                            {terminal.support ?? 'Built-in'}
+                        </td>
                     </tr>
                 {/each}
                 <tr>
                     <th scope="row">No graphics support</th>
                     <td>Plain text</td>
-                    <td>Fallback</td>
+                    <td class="fallback">Fallback</td>
                 </tr>
             </tbody>
         </table>
@@ -403,6 +409,25 @@
 
     td:last-child {
         white-space: nowrap;
+    }
+
+    td:last-child::before {
+        content: '';
+        display: inline-block;
+        width: 0.7em;
+        height: 0.7em;
+        margin-right: 0.5em;
+        vertical-align: 0.03em;
+        border-radius: 50%;
+        background: #32b86a;
+    }
+
+    td.limited::before {
+        background: #f58b32;
+    }
+
+    td.fallback::before {
+        background: #f3ca37;
     }
 
     @media (max-width: 520px) {
