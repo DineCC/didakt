@@ -7653,8 +7653,12 @@ fn imported_stars_start_on_the_first_actual_subscription_in_sidebar_order() {
 
 fn keep_only_provider(workspace: &mut Workspace, position: usize) {
     press(workspace, KeyCode::Home);
+    press(workspace, KeyCode::Tab);
     for index in 1..=10 {
-        press(workspace, KeyCode::Down);
+        if index > 1 {
+            press(workspace, KeyCode::Down);
+        }
+
         if index != position {
             press(workspace, KeyCode::Char(' '));
         }
@@ -7689,18 +7693,38 @@ fn provider_picker_shows_keyboard_focus_separately_from_the_saved_choice() {
         let initial = render(&workspace, width, height);
         press(&mut workspace, KeyCode::Char('u'));
 
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let custom = find_label_after_draw(&workspace, &mut terminal, "Custom");
+        let idle = terminal.backend().buffer()[custom].bg;
+
         for (key, label) in [
-            (KeyCode::Char('j'), "OpenAlex"),
+            (KeyCode::Char('j'), "Custom"),
+            (KeyCode::Tab, "OpenAlex"),
             (KeyCode::End, "USGS"),
             (KeyCode::Char('k'), "eLife"),
             (KeyCode::Home, "All enabled"),
+            (KeyCode::BackTab, "Apply"),
+            (KeyCode::Right, "Cancel"),
+            (KeyCode::Right, "Toggle"),
         ] {
             press(&mut workspace, key);
-            let screen = render(&workspace, width, height);
-            let focused = screen
-                .lines()
-                .find(|line| line.contains('❯') && line.contains(label));
-            assert!(focused.is_some(), "{label}\n{screen}");
+            terminal.draw(|frame| workspace.draw(frame)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let position = if matches!(label, "Custom" | "All enabled") {
+                let y = find_label(buffer, "Custom").y;
+                let row = buffer.area.columns().map(|column| &buffer[(column.x, y)]);
+                let text: String = row.map(|cell| cell.symbol()).collect();
+                assert!(!text.contains('❯'), "{text}");
+
+                let x = text.split_once(label).unwrap().0.chars().count();
+                Position::new(x as u16, y)
+            } else {
+                find_label(buffer, label)
+            };
+
+            let focused = &buffer[position];
+            assert_ne!(focused.bg, idle, "{label}");
+            assert!(!focused.modifier.contains(Modifier::UNDERLINED), "{label}");
         }
 
         press(&mut workspace, KeyCode::Esc);
@@ -8683,7 +8707,7 @@ fn contextual_provider_changes_reroute_search_and_restore_only_matching_cached_r
         for _ in 0..2 {
             press(&mut workspace, KeyCode::Char('u'));
             press(&mut workspace, KeyCode::Home);
-            press(&mut workspace, KeyCode::Down);
+            press(&mut workspace, KeyCode::Tab);
             press(&mut workspace, KeyCode::Char(' '));
             press(&mut workspace, KeyCode::Enter);
         }
