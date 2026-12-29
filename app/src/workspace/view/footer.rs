@@ -16,9 +16,8 @@ use crate::workspace::{
     cite,
     keybindings::{
         ABSTRACT_HINT, ABSTRACT_KEY, ACTIONS_HINT, ADD_PAPERS_HINT, ADD_PAPERS_KEY,
-        EDITOR_ACTIONS_HINT, EXPORT_HINT, EXPORT_KEY, KEYBINDINGS_KEY, NOTES_RETRY_HINT,
-        NOTES_RETRY_KEY, OPEN_NOTEBOOK_HINT, OPEN_QUEUE_HINT, Prefix, REMOVE_PAPER_HINT,
-        REMOVE_PAPER_KEY, SETTINGS_KEY,
+        EDITOR_ACTIONS_HINT, EXPORT_HINT, EXPORT_KEY, KEYBINDINGS_KEY, OPEN_NOTEBOOK_HINT,
+        OPEN_QUEUE_HINT, Prefix, REMOVE_PAPER_HINT, REMOVE_PAPER_KEY, SETTINGS_KEY,
     },
     sidebar::Destination,
     text::{trailing_excerpt, wrapped_excerpt},
@@ -38,6 +37,7 @@ const COMPACT_FOOTER_COLUMNS: usize = 36;
 const MIN_PANE_ROWS: u16 = 2;
 // Keep the mode tabs, input and model or Vim status above the keys.
 const MIN_SIDE_ROWS: u16 = 3;
+const EDITOR_NAVIGATION_WIDTH: usize = "Ctrl-x a Actions Esc Back Ctrl-x p PDF ".len();
 const SAVED_SCOPE_ROWS: u16 = 3;
 const PAPER_LIST_FOOTER_ROWS: usize = 2;
 const READER_FEEDBACK_ROWS: usize = 2;
@@ -1297,7 +1297,7 @@ fn place_reader(workspace: &Workspace, layout: &mut WorkspaceLayout) {
     let side = if pdf.is_empty() && !workspace.showing_citations() {
         // Give the standalone editor's navigation and save status priority over padding.
         let status = editor_save_width(workspace).max("Saved".len());
-        let minimum = ("Ctrl-x a Actions Esc Back Ctrl-x p PDF ".len() + status) as u16;
+        let minimum = (EDITOR_NAVIGATION_WIDTH + status) as u16;
         let inset = theme::PANEL_PADDING.min(editor.width.saturating_sub(minimum) / 2);
         editor.inner(Margin::new(inset, 0))
     } else {
@@ -1342,6 +1342,11 @@ fn place_reader(workspace: &Workspace, layout: &mut WorkspaceLayout) {
                 side_keys.notice(message, message == "Copy failed");
             }
             side_controls(workspace, &mut side_keys, pdf.is_empty());
+            if let Some(status) = workspace.notes.save_status() {
+                // Keep the editor shortcuts intact when the status needs its own row.
+                side_keys.max_rows = 2;
+                side_keys.push(Line::styled(status, theme::muted()), None);
+            }
         } else {
             chat_controls(workspace, &mut side_keys, pdf.is_empty());
         }
@@ -1561,11 +1566,10 @@ fn side_controls(workspace: &Workspace, footer: &mut PaneFooter, standalone: boo
     };
 
     let extra = if workspace.notes.visible {
-        workspace.notes.can_retry().then_some((
-            StatusCommand::EditorControl(NOTES_RETRY_KEY),
-            NOTES_RETRY_HINT,
-            "Retry",
-        ))
+        if let Some((key, hint, label)) = workspace.notes.save_action() {
+            footer.shortcut(StatusCommand::EditorControl(key), hint, label);
+        }
+        None
     } else if suggestions {
         Some((StatusCommand::Prefix('1'), "Ctrl-x 1", "Chat"))
     } else if workspace.assistant.can_submit_draft() {
@@ -1579,7 +1583,14 @@ fn side_controls(workspace: &Workspace, footer: &mut PaneFooter, standalone: boo
     };
 
     if standalone {
-        standalone_editor_controls(footer, escape, extra, editor_save_width(workspace));
+        let mut reserved = editor_save_width(workspace);
+        if workspace.notes.visible
+            && workspace.notes.save_status().is_some()
+            && !footer.fits_width(EDITOR_NAVIGATION_WIDTH + reserved)
+        {
+            reserved = 0;
+        }
+        standalone_editor_controls(footer, escape, extra, reserved);
         return;
     }
 
@@ -1637,6 +1648,13 @@ fn suggestion_controls(footer: &mut PaneFooter, standalone: bool) {
 }
 
 fn editor_save_width(workspace: &Workspace) -> usize {
+    if let Some(status) = workspace.notes.save_status() {
+        return status.len();
+    }
+    if workspace.notes.save_action().is_some() {
+        return 0;
+    }
+
     if workspace.notes.visible
         && let Some(reader) = &workspace.reader
         && let Some(status) = workspace.dashboard.save_status(&reader.paper.id)
@@ -1734,6 +1752,8 @@ fn reader_feedback(workspace: &Workspace, layout: &WorkspaceLayout, footer: &mut
     }
     if layout.paper.is_empty()
         && workspace.notes.visible
+        && workspace.notes.error().is_none()
+        && workspace.notes.save_status().is_none()
         && let Some(status) = workspace.dashboard.save_status(id)
     {
         let label = Line::styled(status.to_owned(), theme::muted());
