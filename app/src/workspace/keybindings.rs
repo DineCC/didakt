@@ -31,6 +31,9 @@ pub(super) const PDF_DARK_MODE_HINT: &str = "Ctrl-x d";
 pub(super) const KEYBINDINGS_KEY: char = '?';
 pub(super) const OPEN_NOTEBOOK_KEY: char = 'o';
 pub(super) const OPEN_NOTEBOOK_HINT: &str = "Ctrl-x o";
+// Ctrl-x h selects the left pane, so the horizontal-wheel toggle uses f
+// (freeze horizontal scrolling).
+pub(super) const HORIZONTAL_WHEEL_KEY: char = 'f';
 
 // Match Texo's tmux-style repeat window for uppercase resize commands.
 const RESIZE_REPEAT_WINDOW: Duration = Duration::from_millis(500);

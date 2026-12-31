@@ -2308,6 +2308,25 @@ fn wheel_pans_the_zoomed_pdf_in_both_directions() {
         raster_cells(&workspace) == original,
         "Scrolling up must restore the original crop"
     );
+
+    // Ctrl-x f toggles the horizontal wheel, shows a notice, and persists.
+    let prefix_f = |workspace: &mut Workspace| {
+        let _ = workspace.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        press(workspace, KeyCode::Char('f'));
+    };
+    prefix_f(&mut workspace);
+    assert!(!workspace.editor_settings.horizontal_wheel);
+    assert!(render(&workspace).contains("Horizontal wheel off"));
+    wheel(&mut workspace, MouseEventKind::ScrollRight);
+    assert!(raster_cells(&workspace) == original);
+    let saved = std::fs::read_to_string(workspace.editor_settings_path.as_ref().unwrap()).unwrap();
+    assert!(saved.contains("\"horizontal_wheel\":false"), "{saved}");
+
+    prefix_f(&mut workspace);
+    assert!(workspace.editor_settings.horizontal_wheel);
+    assert!(render(&workspace).contains("Horizontal wheel on"));
+    wheel(&mut workspace, MouseEventKind::ScrollRight);
+    assert!(raster_cells(&workspace) == shifted);
 }
 
 #[test]

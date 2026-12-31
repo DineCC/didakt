@@ -975,6 +975,29 @@ impl Workspace {
             .set_dark_mode(settings.pdf_dark_mode);
     }
 
+    pub(super) fn toggle_horizontal_wheel(&mut self) {
+        let previous = self.editor_settings;
+        let mut settings = previous;
+        settings.horizontal_wheel = !settings.horizontal_wheel;
+        if let Some(path) = &self.editor_settings_path
+            && settings.save(path, previous).is_err()
+        {
+            return;
+        }
+        self.editor_settings = settings;
+        self.status_notice = Some((
+            format!(
+                "Horizontal wheel {}",
+                if settings.horizontal_wheel {
+                    "on"
+                } else {
+                    "off"
+                }
+            ),
+            std::time::Instant::now(),
+        ));
+    }
+
     pub(super) fn apply_settings(&mut self, settings: EditorSettings) -> io::Result<()> {
         if settings == self.editor_settings {
             return Ok(());

@@ -1236,7 +1236,13 @@ fn general_settings_scroll_resize_cancel_and_reopen_per_library() {
     prefix(&mut workspace, 's');
     assert_eq!(text(&draw(&workspace, 80, 24)), initial);
     press(&mut workspace, KeyCode::Enter);
-    for value in ["‹ Off ›", "‹ Fit page ›", "‹ Off ›", "‹ Off ›", "‹ Advanced ›"] {
+    for value in [
+        "‹ Off ›",
+        "‹ Fit page ›",
+        "‹ Off ›",
+        "‹ Off ›",
+        "‹ Advanced ›",
+    ] {
         press(&mut workspace, KeyCode::Down);
         press(&mut workspace, KeyCode::Right);
         let compact = text(&draw(&workspace, 28, 6));
