@@ -1024,7 +1024,7 @@ fn prefix_feedback_and_searchable_help_keep_the_workspace_underneath() {
 fn open_theme_picker(workspace: &mut Workspace) {
     prefix(workspace, 's');
     press(workspace, KeyCode::Tab);
-    for _ in 0..7 {
+    for _ in 0..8 {
         press(workspace, KeyCode::Down);
     }
     press(workspace, KeyCode::Enter);
@@ -1236,7 +1236,7 @@ fn general_settings_scroll_resize_cancel_and_reopen_per_library() {
     prefix(&mut workspace, 's');
     assert_eq!(text(&draw(&workspace, 80, 24)), initial);
     press(&mut workspace, KeyCode::Enter);
-    for value in ["‹ Off ›", "‹ Fit page ›", "‹ Off ›", "‹ Advanced ›"] {
+    for value in ["‹ Off ›", "‹ Fit page ›", "‹ Off ›", "‹ Off ›", "‹ Advanced ›"] {
         press(&mut workspace, KeyCode::Down);
         press(&mut workspace, KeyCode::Right);
         let compact = text(&draw(&workspace, 28, 6));
@@ -1431,7 +1431,7 @@ fn settings_group_titles_do_not_take_focus_and_arrows_step_both_ways() {
     assert_eq!(changed[label].bg, changed[value].bg);
     assert_ne!(changed[label].bg, settings[label].bg);
 
-    click_label(&mut workspace, &changed, "›");
+    click_label(&mut workspace, &changed, "Novice ›");
     assert!(text(&draw(&workspace, 80, 24)).contains("‹ Intermediate ›"));
 }
 
@@ -1550,6 +1550,7 @@ fn settings_content_stops_at_the_first_and_last_controls() {
             (KeyCode::Char('j'), "Auto-copy text"),
             (KeyCode::Char('j'), "Open PDFs at"),
             (KeyCode::Char('j'), "PDF dark mode"),
+            (KeyCode::Char('j'), "Horizontal wheel"),
             (KeyCode::Char('j'), "Chat level"),
             (KeyCode::Left, "Chat level"),
             (KeyCode::Char('j'), "Reader sidebar"),
@@ -1666,6 +1667,7 @@ fn settings_marks_only_the_focused_general_row() {
         "Auto-copy text",
         "Open PDFs at",
         "PDF dark mode",
+        "Horizontal wheel",
         "Chat level",
         "Reader sidebar",
         "Default tab",
@@ -1676,6 +1678,7 @@ fn settings_marks_only_the_focused_general_row() {
         "Auto-copy",
         "PDF",
         "PDF dark",
+        "H-wheel",
         "Level",
         "Sidebar",
         "Tab",

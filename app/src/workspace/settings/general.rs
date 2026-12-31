@@ -10,10 +10,10 @@ use super::{
 };
 use crate::{scrollbar::ListRows, theme};
 
-const GENERAL_HEIGHT: u16 = SECTION_HEIGHT + 3;
-const GROUPED_ROW_OFFSETS: [u16; 8] = [2, 3, 6, 7, 8, 9, 10, 11];
-const SPACIOUS_ROW_OFFSETS: [u16; 8] = [2, 4, 8, 10, 12, 14, 16, 18];
-const SPACIOUS_HEIGHT: u16 = 19;
+const GENERAL_HEIGHT: u16 = SECTION_HEIGHT + 4;
+const GROUPED_ROW_OFFSETS: [u16; 9] = [2, 3, 6, 7, 8, 9, 10, 11, 12];
+const SPACIOUS_ROW_OFFSETS: [u16; 9] = [2, 4, 8, 10, 12, 14, 16, 18, 20];
+const SPACIOUS_HEIGHT: u16 = 21;
 const SIDEBAR_TABS: [Option<PaperSideMode>; 4] = [
     None,
     Some(PaperSideMode::Chat),
@@ -40,6 +40,7 @@ pub(super) enum Preference {
     AutoCopy,
     PdfFit,
     PdfDarkMode,
+    HorizontalWheel,
     ChatLevel,
     ReaderSidebar,
     SidebarTab,
@@ -47,11 +48,12 @@ pub(super) enum Preference {
 }
 
 impl Preference {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::InputMode,
         Self::AutoCopy,
         Self::PdfFit,
         Self::PdfDarkMode,
+        Self::HorizontalWheel,
         Self::ChatLevel,
         Self::ReaderSidebar,
         Self::SidebarTab,
@@ -63,7 +65,9 @@ impl Preference {
             Self::InputMode => Control::Row(Self::AutoCopy),
             Self::AutoCopy => Control::Row(Self::PdfFit),
             Self::PdfFit => Control::Row(Self::PdfDarkMode),
-            Self::PdfDarkMode => Control::Row(Self::ChatLevel),
+            Self::PdfDarkMode => Control::Row(Self::HorizontalWheel),
+            Self::PdfFit => Control::Row(Self::HorizontalWheel),
+            Self::HorizontalWheel => Control::Row(Self::ChatLevel),
             Self::ChatLevel => Control::Row(Self::ReaderSidebar),
             Self::ReaderSidebar => Control::Row(Self::SidebarTab),
             Self::SidebarTab => Control::Row(Self::Theme),
@@ -78,6 +82,8 @@ impl Preference {
             Self::PdfFit => Control::Row(Self::AutoCopy),
             Self::PdfDarkMode => Control::Row(Self::PdfFit),
             Self::ChatLevel => Control::Row(Self::PdfDarkMode),
+            Self::HorizontalWheel => Control::Row(Self::PdfDarkMode),
+            Self::ChatLevel => Control::Row(Self::HorizontalWheel),
             Self::ReaderSidebar => Control::Row(Self::ChatLevel),
             Self::SidebarTab => Control::Row(Self::ReaderSidebar),
             Self::Theme => Control::Row(Self::SidebarTab),
@@ -90,11 +96,13 @@ impl Preference {
             (Self::AutoCopy, false) => "Auto-copy text",
             (Self::PdfFit, false) => "Open PDFs at",
             (Self::PdfDarkMode, false) => "PDF dark mode",
+            (Self::HorizontalWheel, false) => "Horizontal wheel",
             (Self::ChatLevel, false) => "Chat level",
             (Self::InputMode, true) => "Mode",
             (Self::AutoCopy, true) => "Auto-copy",
             (Self::PdfFit, true) => "PDF",
             (Self::PdfDarkMode, true) => "PDF dark",
+            (Self::HorizontalWheel, true) => "H-wheel",
             (Self::ChatLevel, true) => "Level",
             (Self::ReaderSidebar, false) => "Reader sidebar",
             (Self::ReaderSidebar, true) => "Sidebar",
@@ -144,6 +152,7 @@ impl SettingsDialog {
                 }
             }
             Preference::PdfDarkMode => draft.pdf_dark_mode = !right,
+            Preference::HorizontalWheel => draft.horizontal_wheel = !right,
             Preference::ChatLevel => {
                 let levels = super::ExplanationLevel::ALL;
                 let edge = if right { levels.last() } else { levels.first() };
@@ -180,6 +189,7 @@ impl SettingsDialog {
             Preference::AutoCopy => draft.auto_copy = !draft.auto_copy,
             Preference::PdfFit => draft.pdf_fit = draft.pdf_fit.step(forward),
             Preference::PdfDarkMode => draft.pdf_dark_mode = !draft.pdf_dark_mode,
+            Preference::HorizontalWheel => draft.horizontal_wheel = !draft.horizontal_wheel,
             Preference::ChatLevel => draft.chat_level = draft.chat_level.step(forward),
             Preference::ReaderSidebar => draft.reader_sidebar = !draft.reader_sidebar,
             Preference::SidebarTab => self.step_sidebar_tab(forward, true),
@@ -200,6 +210,7 @@ impl SettingsDialog {
             Preference::AutoCopy => (["On", "Off"], draft.auto_copy),
             Preference::PdfFit => return stepper(area, draft.pdf_fit.label()),
             Preference::PdfDarkMode => (["On", "Off"], draft.pdf_dark_mode),
+            Preference::HorizontalWheel => (["On", "Off"], draft.horizontal_wheel),
             Preference::ChatLevel => return stepper(area, draft.chat_level.label()),
             Preference::ReaderSidebar => (["Show", "Hide"], draft.reader_sidebar),
             Preference::SidebarTab => {
