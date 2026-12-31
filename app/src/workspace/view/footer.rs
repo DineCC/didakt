@@ -1825,7 +1825,12 @@ impl GlobalStatus {
     fn new(layout: &WorkspaceLayout, workspace: &Workspace) -> Self {
         let area = layout.status;
         let width = usize::from(area.width);
-        let indicator = if workspace.prefix.armed && !workspace.overlay_open() {
+        let indicator = if let Some((message, at)) = &workspace.status_notice
+            && at.elapsed() < std::time::Duration::from_secs(2)
+            && message.len() + 1 <= width
+        {
+            Some(Span::styled(format!("{message} "), theme::muted()))
+        } else if workspace.prefix.armed && !workspace.overlay_open() {
             Self::prefix_indicator(width)
         } else {
             None

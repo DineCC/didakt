@@ -209,6 +209,11 @@ const BINDINGS: &[(&str, &str, &str)] = &[
         "Actions for the selected edition",
     ),
     ("PDF reader", "←/→, PgUp/PgDn or h/l", "Turn page"),
+    (
+        "PDF reader",
+        "prefix+f",
+        "Toggle horizontal wheel scrolling",
+    ),
     ("PDF reader", "↑/↓ or j/k", "Scroll page"),
     ("PDF reader", "+ or = / -", "PDF zoom in / out"),
     ("PDF reader", "b / f", "PDF history back / forward"),

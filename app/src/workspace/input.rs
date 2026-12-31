@@ -18,9 +18,9 @@ use super::{
     all_notes::NOTE_KEY,
     confirmation::{Confirmation, ConfirmedAction, DialogAction},
     keybindings::{
-        ACTIONS_KEY, CLEAR_SAVED_FILTERS_KEY, EXPORT_KEY, INSERT_SOURCE_KEY, KEYBINDINGS_KEY,
-        NOTEBOOK_SOURCES_KEY, OPEN_NOTEBOOK_KEY, OPEN_QUEUE_KEY, PrefixInput, REMOVE_PAPER_KEY,
-        SETTINGS_KEY,
+        ACTIONS_KEY, CLEAR_SAVED_FILTERS_KEY, EXPORT_KEY, HORIZONTAL_WHEEL_KEY, INSERT_SOURCE_KEY,
+        KEYBINDINGS_KEY, NOTEBOOK_SOURCES_KEY, OPEN_NOTEBOOK_KEY, OPEN_QUEUE_KEY, PrefixInput,
+        REMOVE_PAPER_KEY, SETTINGS_KEY,
     },
     notebook_sources::SourceLink,
     paper_side,
@@ -737,6 +737,13 @@ impl Workspace {
             'z' | 'u' => self.toggle_workspace_expansion(),
             'A' => self.open_about(),
             SETTINGS_KEY => self.open_settings(),
+            HORIZONTAL_WHEEL_KEY
+                if self.focus.get() == Focus::Content
+                    && self.browse.is_none()
+                    && self.reader.is_some() =>
+            {
+                self.toggle_horizontal_wheel()
+            }
             KEYBINDINGS_KEY => self.open_shortcut_help(),
             OPEN_NOTEBOOK_KEY
                 if self.notebook.appended.is_some() && !self.direct_notebook_shortcut() =>
