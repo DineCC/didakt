@@ -244,7 +244,7 @@ const BINDINGS: &[(&str, &str, &str)] = &[
         "Choose a color in the highlight palette",
     ),
     ("PDF reader", "w", "Fit PDF width"),
-    ("PDF reader", "0", "Fit whole PDF page"),
+    ("PDF reader", "0", "Fit text to window width"),
     ("PDF reader", "[ / ]", "Pan PDF left / right"),
     ("PDF reader", "s", "Add or remove bookmark"),
     (

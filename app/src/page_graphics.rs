@@ -37,6 +37,26 @@ mod worker;
 
 pub(crate) use annotations::Ink;
 
+/// How a newly opened PDF is scaled when the paper has no saved zoom.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InitialFit {
+    #[default]
+    Width,
+    Page,
+    TextWidth,
+}
+
+/// Persisted zoom for one paper. Fit modes re-derive their scale on open,
+/// so they survive window resizes; percent is relative to fit width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case", tag = "mode")]
+pub(crate) enum ZoomState {
+    FitWidth,
+    FitPage,
+    FitTextWidth,
+    Percent { percent: u16 },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HighlightId(Arc<annotations::Passage>);
 
@@ -141,7 +161,8 @@ pub struct PageGraphics {
     backdrop: backdrop::Backdrop,
     drag_pages: HashMap<PageKey, drag::DragPage>,
     path: Option<PathBuf>,
-    initial_zoom: Zoom,
+    initial_fit: InitialFit,
+    pending_zoom: Option<(ZoomState, f64)>,
     layout: Option<DocumentLayout>,
     displayed: Option<Viewport>,
     resumed_anchor: Option<ViewAnchor>,
@@ -220,7 +241,8 @@ impl PageGraphics {
             backdrop: backdrop::Backdrop::default(),
             drag_pages: HashMap::new(),
             path: None,
-            initial_zoom: Zoom::default(),
+            initial_fit: InitialFit::default(),
+            pending_zoom: None,
             layout: None,
             displayed: None,
             resumed_anchor: None,
@@ -678,13 +700,20 @@ impl PageGraphics {
 
     pub(crate) fn fit(&mut self, document: &PdfDocument, page: usize, width: bool) {
         if let Some(layout) = &self.layout {
+            // The Fit button fits the text span to the window; w fits the
+            // whole page width. Without a detected span, Fit falls back to
+            // fit width.
             let zoom = if width {
                 Zoom::default()
             } else {
-                Zoom::FitPage
+                document
+                    .content_span()
+                    .map_or(Zoom::default(), Zoom::fit_text_width)
             };
             self.reflow(document, layout.area, page, zoom);
-            self.reset_pan();
+            if zoom.content_left_fraction().is_none() {
+                self.reset_pan();
+            }
         }
     }
 
@@ -767,6 +796,7 @@ impl PageGraphics {
         self.focused_link = None;
         self.wheel_scroll = None;
         self.path = None;
+        self.pending_zoom = None;
         self.layout = None;
         self.displayed = None;
         self.resumed_anchor = None;
@@ -1466,12 +1496,44 @@ impl PageGraphics {
         }
     }
 
-    pub(crate) fn set_initial_fit_page(&mut self, fit_page: bool) {
-        self.initial_zoom = if fit_page {
-            Zoom::FitPage
-        } else {
-            Zoom::default()
+    pub(crate) fn set_initial_fit(&mut self, fit: InitialFit) {
+        self.initial_fit = fit;
+    }
+
+    /// Queue a saved zoom and horizontal pan for the next document layout.
+    pub(crate) fn restore_zoom(&mut self, zoom: ZoomState, left_fraction: f64) {
+        self.pending_zoom = Some((zoom, left_fraction));
+    }
+
+    pub(crate) fn zoom_state(&self) -> Option<(ZoomState, f64)> {
+        let layout = self.layout.as_ref()?;
+        let state = match layout.zoom {
+            Zoom::FitPage => ZoomState::FitPage,
+            Zoom::FitTextWidth { .. } => ZoomState::FitTextWidth,
+            Zoom::Percent(100) => ZoomState::FitWidth,
+            Zoom::Percent(percent) => ZoomState::Percent { percent },
         };
+        Some((state, layout.left_fraction))
+    }
+
+    fn resolve_zoom(&self, document: &PdfDocument) -> Zoom {
+        if let Some((state, _)) = self.pending_zoom {
+            return match state {
+                ZoomState::FitWidth => Zoom::default(),
+                ZoomState::FitPage => Zoom::FitPage,
+                ZoomState::FitTextWidth => document
+                    .content_span()
+                    .map_or(Zoom::default(), Zoom::fit_text_width),
+                ZoomState::Percent { percent } => Zoom::Percent(percent.clamp(1, 300)),
+            };
+        }
+        match self.initial_fit {
+            InitialFit::Width => Zoom::default(),
+            InitialFit::Page => Zoom::FitPage,
+            InitialFit::TextWidth => document
+                .content_span()
+                .map_or(Zoom::default(), Zoom::fit_text_width),
+        }
     }
 
     fn update_layout(&mut self, area: Rect, document: &PdfDocument, page: usize) {
@@ -1479,8 +1541,14 @@ impl PageGraphics {
         let zoom = self
             .layout
             .as_ref()
-            .map_or(self.initial_zoom, |layout| layout.zoom);
+            .map_or_else(|| self.resolve_zoom(document), |layout| layout.zoom);
         self.reflow(document, area.as_size(), page, zoom);
+        if let Some((_, left)) = self.pending_zoom.take()
+            && zoom.content_left_fraction().is_none()
+            && let Some(layout) = &mut self.layout
+        {
+            layout.left_fraction = left.clamp(0.0, 1.0);
+        }
     }
 
     fn reflow(&mut self, document: &PdfDocument, area: Size, page: usize, zoom: Zoom) {

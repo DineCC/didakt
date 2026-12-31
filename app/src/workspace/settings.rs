@@ -69,12 +69,35 @@ impl EditorInputMode {
     }
 }
 
-#[derive(Clone, Copy, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum PdfFit {
     #[default]
     Width,
     Page,
+    TextWidth,
+}
+
+impl PdfFit {
+    const ALL: [Self; 3] = [Self::Width, Self::Page, Self::TextWidth];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Width => "Fit width",
+            Self::Page => "Fit page",
+            Self::TextWidth => "Fit text",
+        }
+    }
+
+    fn step(self, forward: bool) -> Self {
+        let index = Self::ALL.iter().position(|fit| *fit == self).unwrap_or(0);
+        let next = if forward {
+            (index + 1) % Self::ALL.len()
+        } else {
+            (index + Self::ALL.len() - 1) % Self::ALL.len()
+        };
+        Self::ALL[next]
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
@@ -985,7 +1008,11 @@ impl Workspace {
             .set_default_level(self.editor_settings.chat_level);
         self.graphics
             .get_mut()
-            .set_initial_fit_page(self.editor_settings.pdf_fit == PdfFit::Page);
+            .set_initial_fit(match self.editor_settings.pdf_fit {
+                PdfFit::Width => crate::page_graphics::InitialFit::Width,
+                PdfFit::Page => crate::page_graphics::InitialFit::Page,
+                PdfFit::TextWidth => crate::page_graphics::InitialFit::TextWidth,
+            });
     }
 
     pub(super) fn handle_settings(&mut self, event: Event, screen: Rect) -> bool {
@@ -1020,6 +1047,21 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_fit_reads_legacy_values_and_cycles_three_modes() {
+        for (json, expected) in [
+            ("\"width\"", PdfFit::Width),
+            ("\"page\"", PdfFit::Page),
+            ("\"text_width\"", PdfFit::TextWidth),
+        ] {
+            assert_eq!(serde_json::from_str::<PdfFit>(json).unwrap(), expected);
+        }
+        assert_eq!(PdfFit::Width.step(true), PdfFit::Page);
+        assert_eq!(PdfFit::Page.step(true), PdfFit::TextWidth);
+        assert_eq!(PdfFit::TextWidth.step(true), PdfFit::Width);
+        assert_eq!(PdfFit::Width.step(false), PdfFit::TextWidth);
+    }
 
     #[test]
     fn doaj_keyboard_focus_returns_to_adjacent_sources_on_short_screens() {

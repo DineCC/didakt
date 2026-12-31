@@ -17,6 +17,25 @@ const PAGE_GUTTER_ROWS: u64 = 1;
 pub(super) enum Zoom {
     Percent(u16),
     FitPage,
+    // Scale so the document's typical content span (page-width fractions,
+    // in thousandths) exactly fills the viewport width.
+    FitTextWidth { left: u16, right: u16 },
+}
+
+impl Zoom {
+    pub(super) fn fit_text_width(span: (f64, f64)) -> Self {
+        Self::FitTextWidth {
+            left: (span.0 * 1000.0).round() as u16,
+            right: (span.1 * 1000.0).round() as u16,
+        }
+    }
+
+    pub(super) fn content_left_fraction(self) -> Option<f64> {
+        match self {
+            Self::FitTextWidth { left, .. } => Some(f64::from(left) / 1000.0),
+            _ => None,
+        }
+    }
 }
 
 impl Default for Zoom {
@@ -176,7 +195,7 @@ impl DocumentLayout {
         Self {
             area,
             zoom,
-            left_fraction: 0.0,
+            left_fraction: zoom.content_left_fraction().unwrap_or(0.0),
             crop_in_worker,
             pages,
             scroll_origin: None,
@@ -395,6 +414,11 @@ impl DocumentLayout {
     }
 
     pub(super) fn restore_pan(&mut self, previous: &Self, page: usize) {
+        // Fit-text-width derives its pan from the content span on every
+        // reflow, so a resize keeps the text flush with both edges.
+        if self.zoom.content_left_fraction().is_some() {
+            return;
+        }
         self.left_fraction = previous.left_fraction;
         if self.zoom == previous.zoom {
             // A resize should not round the source column on every reflow.
@@ -585,6 +609,18 @@ impl PageLayout {
 
         let (width, percent) = match zoom {
             Zoom::FitPage => (whole_page_width, fit_percent),
+            Zoom::FitTextWidth { left, right } => {
+                // Content span fills the pane: page width grows by the
+                // inverse span, and the layout pans to the content's left.
+                let span = f64::from(right.saturating_sub(left)) / 1000.0;
+                let columns = if span > 0.0 {
+                    f64::from(area.width) / span
+                } else {
+                    f64::from(fit_width)
+                };
+                let width = (columns.round() as u16).clamp(1, max_width);
+                (width, percent_of_fit_width(width).max(1))
+            }
             Zoom::Percent(requested) => {
                 let columns =
                     f64::from(fit_width) * f64::from(requested) / f64::from(FIT_WIDTH_PERCENT);

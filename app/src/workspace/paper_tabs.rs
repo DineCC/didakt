@@ -234,6 +234,7 @@ impl Workspace {
 
     // Browse temporarily owns focus, so it passes the panes it covered.
     pub(super) fn park_reader_with_panes(&mut self, panes: PaneOrigin) -> Option<PaperId> {
+        self.flush_reading_state();
         self.dismiss_tab_menu();
         let mut reader = self.reader.take()?;
         self.cancel_reader_citations();

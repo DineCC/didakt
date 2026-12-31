@@ -99,7 +99,7 @@ impl Command {
             Self::ZoomPane => "Zoom or restore pane",
             Self::ResetPanes => "Reset pane sizes",
             Self::Quit => "Quit",
-            Self::FitPage => "Fit whole PDF page",
+            Self::FitPage => "Fit text to window width",
             Self::FitWidth => "Fit PDF width",
             Self::RecoverDraft => "Keep a copy",
             Self::ExplainPage => "Explain current PDF page",

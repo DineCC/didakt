@@ -128,7 +128,15 @@ impl SettingsDialog {
                 };
             }
             Preference::AutoCopy => draft.auto_copy = !right,
-            Preference::PdfFit => draft.pdf_fit = if right { PdfFit::Page } else { PdfFit::Width },
+            Preference::PdfFit => {
+                // Directional keys stop at the ends, like ChatLevel.
+                let stepped = draft.pdf_fit.step(right);
+                let wraps = (right && stepped == PdfFit::ALL[0])
+                    || (!right && stepped == PdfFit::ALL[PdfFit::ALL.len() - 1]);
+                if !wraps {
+                    draft.pdf_fit = stepped;
+                }
+            }
             Preference::ChatLevel => {
                 let levels = super::ExplanationLevel::ALL;
                 let edge = if right { levels.last() } else { levels.first() };
@@ -163,12 +171,7 @@ impl SettingsDialog {
         match preference {
             Preference::InputMode => draft.input_mode = draft.input_mode.toggle(),
             Preference::AutoCopy => draft.auto_copy = !draft.auto_copy,
-            Preference::PdfFit => {
-                draft.pdf_fit = match draft.pdf_fit {
-                    PdfFit::Width => PdfFit::Page,
-                    PdfFit::Page => PdfFit::Width,
-                };
-            }
+            Preference::PdfFit => draft.pdf_fit = draft.pdf_fit.step(forward),
             Preference::ChatLevel => draft.chat_level = draft.chat_level.step(forward),
             Preference::ReaderSidebar => draft.reader_sidebar = !draft.reader_sidebar,
             Preference::SidebarTab => self.step_sidebar_tab(forward, true),
@@ -187,7 +190,7 @@ impl SettingsDialog {
                 draft.input_mode == EditorInputMode::Standard,
             ),
             Preference::AutoCopy => (["On", "Off"], draft.auto_copy),
-            Preference::PdfFit => (["Fit width", "Fit page"], draft.pdf_fit == PdfFit::Width),
+            Preference::PdfFit => return stepper(area, draft.pdf_fit.label()),
             Preference::ChatLevel => return stepper(area, draft.chat_level.label()),
             Preference::ReaderSidebar => (["Show", "Hide"], draft.reader_sidebar),
             Preference::SidebarTab => {
