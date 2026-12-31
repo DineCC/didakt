@@ -1926,11 +1926,36 @@ fn reader_raster_grows_with_the_pane_and_reuses_resize_headroom() {
 #[test]
 fn large_zoom_bounds_the_reader_bitmap_without_changing_page_proportions() {
     let graphics = PageGraphics::for_test();
-    let portrait = Size::new(200, 200);
+    let portrait = Size::new(400, 400);
     let (width, height) = graphics.backend.reader_bounds(portrait);
 
     assert_eq!(height, raster::MAX_READER_EDGE_PIXELS);
     assert_eq!(width * 2, height);
+}
+
+#[test]
+fn retina_zoom_renders_at_native_pixels_until_the_edge_cap() {
+    // Retina cell of 20x40 device pixels; an A4 page at 200% zoom spans
+    // 160x114 cells and must not be downscaled before upload.
+    let graphics = PageGraphics::for_test_with_cell(20, 40);
+    assert_eq!(
+        graphics.backend.reader_bounds(Size::new(160, 114)),
+        (3200, 4560)
+    );
+
+    // At 300% the page needs 4800x6800; only the height hits the cap.
+    let (width, height) = graphics.backend.reader_bounds(Size::new(240, 170));
+    assert_eq!(height, raster::MAX_READER_EDGE_PIXELS);
+    assert_eq!(width, 4337);
+}
+
+#[test]
+fn square_pages_stay_within_the_reader_pixel_budget() {
+    let graphics = PageGraphics::for_test_with_cell(20, 40);
+    let (width, height) = graphics.backend.reader_bounds(Size::new(400, 200));
+
+    assert_eq!(width, height);
+    assert!(u64::from(width) * u64::from(height) <= raster::MAX_READER_PIXELS);
 }
 
 #[test]

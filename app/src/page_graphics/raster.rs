@@ -10,9 +10,14 @@ use image::{DynamicImage, ImageReader, Limits};
 
 use super::worker::PageSource;
 
-// Keep each decoded page below 24 MiB of RGB, even for a square page.
-// Kitty and Herdr use the same limit for the uploaded bitmap.
-pub(super) const MAX_READER_EDGE_PIXELS: u32 = 2880;
+// The whole page is uploaded as one bitmap and the terminal scales it to
+// the cell grid, so this cap is also the sharpness ceiling at high zoom:
+// a portrait page needs roughly 4,500 px of height at 200% on a Retina
+// terminal. 6,144 keeps zoom sharp to about 270% there. The pixel budget
+// bounds memory for square pages, whose edges would otherwise both reach
+// the cap (28 Mpx is about 80 MiB of RGB).
+pub(super) const MAX_READER_EDGE_PIXELS: u32 = 6144;
+pub(super) const MAX_READER_PIXELS: u64 = 28_000_000;
 pub(super) const RASTER_ROUNDING_PIXELS: u32 = 1;
 const RASTER_TIMEOUT: Duration = Duration::from_secs(12);
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(20);

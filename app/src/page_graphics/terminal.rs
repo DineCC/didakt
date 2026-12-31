@@ -42,7 +42,7 @@ use ratatui_image::{
 use super::{
     herdr::HerdrPage,
     layout::{ColumnCrop, MAX_FIT_WIDTH_PIXELS, PageSlice},
-    raster::MAX_READER_EDGE_PIXELS,
+    raster::{MAX_READER_EDGE_PIXELS, MAX_READER_PIXELS},
 };
 
 const CAPABILITY_QUERY_TIMEOUT_MS: i32 = 500;
@@ -147,7 +147,17 @@ impl GraphicsBackend {
             return (HALFBLOCK_SOURCE_EDGE_PIXELS, HALFBLOCK_SOURCE_EDGE_PIXELS);
         }
 
-        bitmap_bounds(cells, self.cell(), MAX_READER_EDGE_PIXELS)
+        let (width, height) = bitmap_bounds(cells, self.cell(), MAX_READER_EDGE_PIXELS);
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels <= MAX_READER_PIXELS {
+            return (width, height);
+        }
+
+        // Square pages reach the edge cap on both axes. Scale down to the
+        // pixel budget so one decoded page stays bounded in memory.
+        let ratio = (MAX_READER_PIXELS as f64 / pixels as f64).sqrt();
+        let scaled = |edge: u32| (f64::from(edge) * ratio).floor().max(1.0) as u32;
+        (scaled(width), scaled(height))
     }
 
     pub(super) fn inline_bounds(&self, cells: Size) -> (u32, u32) {
@@ -434,6 +444,17 @@ pub(super) fn fit_bitmap(
     });
 
     let source = cropped.as_ref().unwrap_or(raster);
+
+    // A raster rendered for exactly this grid needs no resampling pass.
+    if source.width() == width && source.height() == image_height {
+        if image_height == height {
+            return source.clone();
+        }
+        let mut aligned = RgbImage::from_pixel(width, height, Rgb([255; 3]));
+        imageops::replace(&mut aligned, &source.to_rgb8(), 0, 0);
+        return DynamicImage::ImageRgb8(aligned);
+    }
+
     let scratch_pixels = u64::from(source.width()) * u64::from(image_height);
 
     // Bilinear sampling covers a 2x2 neighborhood. Keep the wider Triangle
@@ -1598,7 +1619,32 @@ mod tests {
     use image::{GrayImage, Luma, Rgb, RgbImage};
     use ratatui::{layout::Size, style::Color};
 
-    use super::{batch_tmux_upload, encode_monochrome, fit_reader_pixels, wrap_passthrough};
+    use super::{
+        batch_tmux_upload, encode_monochrome, fit_bitmap, fit_reader_pixels, wrap_passthrough,
+    };
+    use image::DynamicImage;
+    use ratatui_image::FontSize;
+
+    #[test]
+    fn fit_bitmap_keeps_pixels_exact_when_the_raster_matches_the_grid() {
+        // Checkerboard: any resampling pass would blend neighboring pixels.
+        let raster = RgbImage::from_fn(40, 80, |x, y| {
+            if (x + y) % 2 == 0 {
+                Rgb([0, 0, 0])
+            } else {
+                Rgb([255, 255, 255])
+            }
+        });
+        let fitted = fit_bitmap(
+            &DynamicImage::ImageRgb8(raster.clone()),
+            Size::new(2, 2),
+            FontSize::new(20, 40),
+            (40, 80),
+            None,
+        );
+
+        assert_eq!(fitted.into_rgb8(), raster);
+    }
 
     #[cfg(unix)]
     #[test]
