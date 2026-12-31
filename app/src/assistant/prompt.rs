@@ -154,6 +154,9 @@ pub struct AssistantPrompt {
     pub instructions: String,
     pub input: String,
     pub(super) supplied_pages: Vec<usize>,
+    // Stable per-conversation ID sent as X-Hermes-Session-Id by the custom
+    // provider so each Didakt conversation maps to one Hermes session.
+    pub(super) session_id: Option<String>,
 }
 
 pub(super) use crate::conversation_storage::CompletedTurn as Turn;
@@ -311,6 +314,7 @@ pub(super) fn build_findings_prompt(paper: &Paper, pages: &[String]) -> Option<F
         input: serde_json::to_string(&input)
             .expect("findings input only contains serializable fields"),
         supplied_pages,
+        session_id: None,
     };
 
     Some(FindingsPrompt {
@@ -378,6 +382,7 @@ pub(super) fn build_prompt(
         instructions,
         input,
         supplied_pages,
+        session_id: None,
     })
 }
 

@@ -12,14 +12,17 @@ use zeroize::Zeroizing;
 use super::AnswerProgress;
 use super::prompt::AssistantPrompt;
 use super::provider::{Answer, AssistantError, DEFAULT_CODEX_MODEL, answer_schema};
-use super::provider_profile::{Profile, Provider};
+use super::provider_profile::{Profile, Provider, normalize_base_url};
 
+mod custom;
 mod deepseek;
 mod gemini;
 mod stream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
+// Agent backends run tools before answering; a Hermes turn can take minutes.
+const CUSTOM_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 const MAX_CATALOG_PAGES: usize = 100;
@@ -69,7 +72,7 @@ fn model_catalog(provider: Provider) -> &'static [(&'static str, &'static str)] 
         Provider::Gemini => gemini::MODELS,
         Provider::DeepSeek => deepseek::MODELS,
         Provider::Copilot => &[(super::copilot::AUTO, "Auto")],
-        Provider::Ollama | Provider::Disconnected => &[],
+        Provider::Ollama | Provider::Custom | Provider::Disconnected => &[],
     }
 }
 
@@ -114,8 +117,15 @@ impl ApiProviders {
         }
     }
 
-    fn base_url(&self, provider: Provider) -> Result<&str, AssistantError> {
+    fn base_url<'a>(
+        &'a self,
+        provider: Provider,
+        custom: Option<&'a str>,
+    ) -> Result<&'a str, AssistantError> {
         match provider {
+            Provider::Custom => custom
+                .filter(|url| normalize_base_url(url).as_deref() == Some(*url))
+                .ok_or(AssistantError::CustomBaseUrl),
             Provider::OpenAi => Ok(&self.openai),
             Provider::DeepSeek => Ok(&self.deepseek),
             Provider::Gemini => Ok(&self.gemini),
@@ -127,10 +137,11 @@ impl ApiProviders {
     pub(super) async fn models(
         &self,
         provider: Provider,
+        custom_base_url: Option<&str>,
         key: &SecretString,
         admit_request: impl Fn() -> Result<Option<File>, AssistantError>,
     ) -> Result<Vec<String>, AssistantError> {
-        let base = self.base_url(provider)?;
+        let base = self.base_url(provider, custom_base_url)?;
         let client = client(provider, CATALOG_TIMEOUT)?;
         let headers = headers(provider, key)?;
         let curated = model_catalog(provider);
@@ -143,11 +154,23 @@ impl ApiProviders {
                 fetch_models(client, provider, &endpoint, headers, admit_request).await?
             };
 
-            let models: Vec<String> = curated
-                .iter()
-                .filter(|(model, _)| ids.iter().any(|id| id == model))
-                .map(|(model, _)| (*model).into())
-                .collect();
+            // Custom endpoints list whatever they serve (for Hermes, the
+            // profile name); there is no curated catalog to filter against.
+            let models: Vec<String> = if provider == Provider::Custom {
+                let mut models: Vec<String> = Vec::new();
+                for id in ids {
+                    if super::provider_profile::valid_custom_model(&id) && !models.contains(&id) {
+                        models.push(id);
+                    }
+                }
+                models
+            } else {
+                curated
+                    .iter()
+                    .filter(|(model, _)| ids.iter().any(|id| id == model))
+                    .map(|(model, _)| (*model).into())
+                    .collect()
+            };
             if models.is_empty() {
                 return Err(AssistantError::NoProviderModels);
             }
@@ -166,12 +189,18 @@ impl ApiProviders {
         progress: AnswerProgress,
         admit_request: impl Fn() -> Result<Option<File>, AssistantError>,
     ) -> Result<Answer, AssistantError> {
-        let base = self.base_url(profile.provider)?;
+        let base = self.base_url(profile.provider, profile.base_url.as_deref())?;
         let (path, payload) = match profile.provider {
             Provider::OpenAi => ("responses".to_owned(), openai_request(profile, prompt)),
             Provider::Anthropic => ("messages".to_owned(), anthropic_request(profile, prompt)),
+            Provider::Custom => (
+                "chat/completions".to_owned(),
+                custom::request(&profile.model, prompt),
+            ),
             Provider::DeepSeek => {
-                let available = self.models(profile.provider, key, &admit_request).await?;
+                let available = self
+                    .models(profile.provider, None, key, &admit_request)
+                    .await?;
                 if !available.contains(&profile.model) {
                     return Err(AssistantError::ProviderModel);
                 }
@@ -185,12 +214,26 @@ impl ApiProviders {
             _ => return Err(AssistantError::ProviderDisconnected),
         };
 
-        let request = client(profile.provider, REQUEST_TIMEOUT)?
+        let timeout = if profile.provider == Provider::Custom {
+            CUSTOM_REQUEST_TIMEOUT
+        } else {
+            REQUEST_TIMEOUT
+        };
+        let mut request = client(profile.provider, timeout)?
             .post(format!("{base}/{path}"))
             .headers(headers(profile.provider, key)?)
             .header(ACCEPT, stream::CONTENT_TYPE)
             .json(&payload);
-        let response = send_request(request, admit_request).await?;
+        if profile.provider == Provider::Custom
+            && let Some(session_id) = &prompt.session_id
+        {
+            // One Didakt conversation maps to one Hermes session. Other
+            // OpenAI-compatible services ignore the unknown header.
+            request = request.header("x-hermes-session-id", session_id);
+        }
+        let response = send_request(request, admit_request)
+            .await
+            .map_err(|error| custom_network_error(profile.provider, error))?;
 
         let response = if profile.provider == Provider::Gemini {
             gemini::check_response(response).await?
@@ -239,7 +282,9 @@ async fn fetch_models(
             }
         }
 
-        let response = send_request(request, &admit_request).await?;
+        let response = send_request(request, &admit_request)
+            .await
+            .map_err(|error| custom_network_error(provider, error))?;
         let page = read_json(response, &mut remaining).await?;
         let data = page["data"]
             .as_array()
@@ -304,7 +349,7 @@ fn client(provider: Provider, timeout: Duration) -> Result<Client, AssistantErro
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
 
-    if provider == Provider::DeepSeek {
+    if matches!(provider, Provider::DeepSeek | Provider::Custom) {
         builder = builder.no_proxy();
     }
 
@@ -314,7 +359,7 @@ fn client(provider: Provider, timeout: Duration) -> Result<Client, AssistantErro
 fn headers(provider: Provider, key: &SecretString) -> Result<HeaderMap, AssistantError> {
     let mut headers = HeaderMap::new();
     let (name, value) = match provider {
-        Provider::OpenAi | Provider::DeepSeek => {
+        Provider::OpenAi | Provider::DeepSeek | Provider::Custom => {
             (AUTHORIZATION, format!("Bearer {}", key.expose_secret()))
         }
         Provider::Gemini => (
@@ -379,5 +424,15 @@ fn network_error(error: reqwest::Error) -> AssistantError {
         AssistantError::ProviderTimeout
     } else {
         AssistantError::ProviderNetwork
+    }
+}
+
+fn custom_network_error(provider: Provider, error: AssistantError) -> AssistantError {
+    // A refused connection usually means the local service is not running;
+    // say so instead of blaming the network in general.
+    if provider == Provider::Custom && error == AssistantError::ProviderNetwork {
+        AssistantError::CustomUnreachable
+    } else {
+        error
     }
 }

@@ -24,6 +24,7 @@ pub enum Provider {
     Gemini,
     DeepSeek,
     Copilot,
+    Custom,
     Disconnected,
 }
 
@@ -37,6 +38,7 @@ impl Provider {
             Self::DeepSeek => "DeepSeek API",
             Self::Copilot => "GitHub Copilot",
             Self::Ollama => "Ollama (local)",
+            Self::Custom => "Custom (OpenAI-compatible)",
             Self::Disconnected => "Not connected",
         }
     }
@@ -47,6 +49,7 @@ impl Provider {
             Self::Gemini => Some("GEMINI_API_KEY"),
             Self::DeepSeek => Some("DEEPSEEK_API_KEY"),
             Self::Anthropic => Some("ANTHROPIC_API_KEY"),
+            Self::Custom => Some("DIDAKT_CUSTOM_API_KEY"),
             _ => None,
         }
     }
@@ -70,6 +73,10 @@ pub(super) struct Profile {
     // Each login invalidates older windows, even when the provider and model match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) credential_revision: Option<Uuid>,
+    // Only the custom provider carries an endpoint. Older profile files
+    // predate this field, so it defaults to None when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) base_url: Option<String>,
 }
 
 impl Default for Profile {
@@ -85,6 +92,7 @@ impl Profile {
             model: model.into(),
             key_source: KeySource::Saved,
             credential_revision: None,
+            base_url: None,
         }
     }
 
@@ -172,6 +180,18 @@ impl Profile {
 
         if self.provider == Provider::Ollama {
             return super::ollama::valid_model(&self.model);
+        }
+
+        if self.provider == Provider::Custom {
+            return self
+                .base_url
+                .as_deref()
+                .is_some_and(|url| normalize_base_url(url).as_deref() == Some(url))
+                && valid_custom_model(&self.model);
+        }
+
+        if self.base_url.is_some() {
+            return false;
         }
 
         !self.model.is_empty()
@@ -350,4 +370,66 @@ pub(super) fn resolve_key(
     validate_key(&key)?;
 
     Ok(key)
+}
+
+pub(super) const MAX_BASE_URL_BYTES: usize = 512;
+
+/// Validate and normalize a custom provider base URL. Only http and https
+/// are accepted; plain http is allowed so local services such as Hermes,
+/// Pi, oMLX, or LM Studio on 127.0.0.1 work without TLS. A trailing slash
+/// is removed so paths can be appended with a single separator.
+pub(super) fn normalize_base_url(raw: &str) -> Option<String> {
+    let url = raw.trim();
+    if url.is_empty() || url.len() > MAX_BASE_URL_BYTES {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    // No credentials, query, or fragment: the key travels in a header.
+    if rest.is_empty()
+        || rest.contains(['@', '?', '#'])
+        || !rest.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return None;
+    }
+    let (host_port, path) = match rest.split_once('/') {
+        Some((host_port, path)) => (host_port, path),
+        None => (rest, ""),
+    };
+    let host = match host_port.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            if port.parse::<u32>().is_ok_and(|port| port > 65_535) {
+                return None;
+            }
+            host
+        }
+        _ => host_port,
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-.:".contains(&byte))
+    {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    if path.is_empty() {
+        Some(format!("{scheme}://{host_port}"))
+    } else {
+        Some(format!("{scheme}://{host_port}/{path}"))
+    }
+}
+
+pub(super) fn valid_custom_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= MAX_MODEL_BYTES
+        && model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._/:".contains(&byte))
 }

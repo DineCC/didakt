@@ -395,6 +395,7 @@ fn prompt() -> AssistantPrompt {
         instructions: "Answer with physical PDF citations.".to_owned(),
         input: "Synthetic excerpt for page 3".to_owned(),
         supplied_pages: vec![3],
+        session_id: None,
     }
 }
 

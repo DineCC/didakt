@@ -548,6 +548,7 @@ impl PendingReply {
                     Provider::Copilot => "Waiting for GitHub Copilot",
                     Provider::DeepSeek => "Waiting for DeepSeek",
                     Provider::Ollama => "Waiting for Ollama",
+                    Provider::Custom => "Waiting for the custom provider",
                     Provider::Disconnected => "Waiting",
                 };
 
