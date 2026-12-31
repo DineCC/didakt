@@ -12,13 +12,17 @@ const FIT_WIDTH_PERCENT: u16 = 100;
 const MAX_ZOOM_PERCENT: u16 = 300;
 const ZOOM_STEP_PERCENT: u16 = 10;
 const PAGE_GUTTER_ROWS: u64 = 1;
+// Fit text width scales the content span to this fraction of the window
+// width, centered. Dana asked to try 90% instead of filling the window.
+const FIT_TEXT_WIDTH_FRACTION: f64 = 0.90;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Zoom {
     Percent(u16),
     FitPage,
     // Scale so the document's typical content span (page-width fractions,
-    // in thousandths) exactly fills the viewport width.
+    // in thousandths) takes FIT_TEXT_WIDTH_FRACTION of the viewport width,
+    // centered.
     FitTextWidth { left: u16, right: u16 },
 }
 
@@ -30,9 +34,16 @@ impl Zoom {
         }
     }
 
+    // Page-width fraction at the viewport's left edge: the content's left
+    // edge minus the centering margin, so the span sits centered.
     pub(super) fn content_left_fraction(self) -> Option<f64> {
         match self {
-            Self::FitTextWidth { left, .. } => Some(f64::from(left) / 1000.0),
+            Self::FitTextWidth { left, right } => {
+                let span = f64::from(right.saturating_sub(left)) / 1000.0;
+                let margin =
+                    span * (1.0 - FIT_TEXT_WIDTH_FRACTION) / (2.0 * FIT_TEXT_WIDTH_FRACTION);
+                Some((f64::from(left) / 1000.0 - margin).max(0.0))
+            }
             _ => None,
         }
     }
@@ -415,7 +426,7 @@ impl DocumentLayout {
 
     pub(super) fn restore_pan(&mut self, previous: &Self, page: usize) {
         // Fit-text-width derives its pan from the content span on every
-        // reflow, so a resize keeps the text flush with both edges.
+        // reflow, so a resize keeps the text centered at the fit fraction.
         if self.zoom.content_left_fraction().is_some() {
             return;
         }
@@ -610,11 +621,12 @@ impl PageLayout {
         let (width, percent) = match zoom {
             Zoom::FitPage => (whole_page_width, fit_percent),
             Zoom::FitTextWidth { left, right } => {
-                // Content span fills the pane: page width grows by the
-                // inverse span, and the layout pans to the content's left.
+                // Content span takes FIT_TEXT_WIDTH_FRACTION of the pane,
+                // centered: page width grows by the inverse span, and the
+                // layout pans so equal margins flank the content.
                 let span = f64::from(right.saturating_sub(left)) / 1000.0;
                 let columns = if span > 0.0 {
-                    f64::from(area.width) / span
+                    f64::from(area.width) * FIT_TEXT_WIDTH_FRACTION / span
                 } else {
                     f64::from(fit_width)
                 };

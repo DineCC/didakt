@@ -417,7 +417,7 @@ fn selection_hits_respect_both_crops_at_a_narrow_seam() {
 }
 
 #[test]
-fn fit_text_width_fills_the_window_with_the_content_span() {
+fn fit_text_width_scales_the_content_span_to_ninety_percent_centered() {
     let area = Size::new(100, 40);
     let cell = FontSize::new(10, 20);
     let pages = [crate::pdf::PageDimensions {
@@ -426,13 +426,16 @@ fn fit_text_width_fills_the_window_with_the_content_span() {
     // Content occupies the middle 80% of the page width.
     let layout = DocumentLayout::new(area, cell, &pages, Zoom::fit_text_width((0.1, 0.9)), false);
     let key = layout.key(1).unwrap();
-    assert_eq!(key.cells.width, 125);
-    assert_eq!(layout.left_fraction, 0.1);
+    // 90% of the 100-column window for an 80% span: 112.5, rounded.
+    assert_eq!(key.cells.width, 113);
+    // Centered: 5% window margin each side is 0.8 * 0.1 / 1.8 of the page.
+    let margin = 0.8 * 0.1 / 1.8;
+    assert!((layout.left_fraction - (0.1 - margin)).abs() < 1e-9);
     // Percent stays relative to fit width (100 columns here).
-    assert_eq!(layout.zoom_percent(1), 125);
+    assert_eq!(layout.zoom_percent(1), 113);
     // Zoom keys continue from the fitted scale.
-    assert_eq!(layout.step_zoom(1, true), Zoom::Percent(130));
-    assert_eq!(layout.step_zoom(1, false), Zoom::Percent(120));
+    assert_eq!(layout.step_zoom(1, true), Zoom::Percent(120));
+    assert_eq!(layout.step_zoom(1, false), Zoom::Percent(110));
 }
 
 #[test]
