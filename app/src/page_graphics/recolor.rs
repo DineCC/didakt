@@ -3,8 +3,9 @@
 //! The mapping follows the spirit of zathura's recolor: near-grayscale
 //! pixels (page background, body text, rules) are mapped onto the current
 //! theme's background/foreground axis, while saturated pixels keep their
-//! hue and only have their lightness adjusted, so figures and photos do
-//! not turn into negatives.
+//! original color, so figures and photos do not turn into negatives. The
+//! only adjustment is lifting very dark saturated colors (dark blue links,
+//! dark red rules) enough to stay visible against a dark page.
 
 use image::{DynamicImage, Rgb, Rgba};
 use ratatui::style::Color;
@@ -24,6 +25,11 @@ const GRAY_CHANNEL_SPREAD: u8 = 12;
 // gray spread and this saturation the two mappings are blended so tinted
 // grays do not band.
 const FULL_COLOR_SATURATION: f32 = 0.35;
+// HSL lightness floor for saturated pixels. Colors darker than this are
+// lifted to it (hue and saturation unchanged) so dark blue links and
+// similar ink remain readable on a dark page; everything brighter keeps
+// its exact original color.
+const MIN_COLOR_LIGHTNESS: f32 = 0.32;
 
 /// The two endpoints a page is recolored between: original white maps to
 /// `background`, original black maps to `foreground`.
@@ -74,10 +80,15 @@ impl PageColors {
         }
 
         let (hue, saturation, lightness) = hsl(pixel);
-        // Invert lightness, compressed so saturated colors stay visible
-        // against a dark page without washing out to pastel.
-        let inverted = 0.12 + 0.76 * (1.0 - lightness);
-        let colored = rgb_from_hsl(hue, saturation, inverted);
+        // Keep the original color: inverting lightness turns photos and
+        // figures into negatives even though the hue survives. Only lift
+        // very dark colors, which would otherwise vanish on a dark page.
+        let lifted = lightness.max(MIN_COLOR_LIGHTNESS);
+        let colored = if lifted == lightness {
+            pixel
+        } else {
+            rgb_from_hsl(hue, saturation, lifted)
+        };
 
         // Blend by saturation so weakly tinted pixels stay close to the
         // paper/ink axis instead of jumping to a saturated color.
@@ -218,13 +229,28 @@ mod tests {
     }
 
     #[test]
-    fn dark_saturated_colors_lighten_and_light_ones_darken() {
+    fn saturated_colors_keep_their_original_color() {
+        let colors = didakt();
+        // Figure/photo colors pass through unchanged instead of having
+        // their lightness inverted into a negative.
+        for pixel in [[191, 25, 45], [35, 107, 178], [255, 180, 180], [0, 200, 0]] {
+            assert_eq!(recolored(colors, pixel), pixel, "{pixel:?} changed");
+        }
+    }
+
+    #[test]
+    fn very_dark_saturated_colors_are_lifted_to_stay_visible() {
         let colors = didakt();
         let dark_red = recolored(colors, [120, 10, 10]);
         assert!(dark_red[0] > 120, "dark red should lighten: {dark_red:?}");
-        let light_red = recolored(colors, [255, 180, 180]);
-        assert!(light_red[0] < 255, "light red should darken: {light_red:?}");
-        assert!(light_red[0] > light_red[1]);
+        assert!(dark_red[0] > dark_red[1] && dark_red[0] > dark_red[2]);
+        // A dark blue link lifts instead of vanishing on the dark page.
+        let dark_blue = recolored(colors, [0, 0, 139]);
+        assert!(
+            dark_blue[2] > 139,
+            "dark blue should lighten: {dark_blue:?}"
+        );
+        assert_eq!(dark_blue[0], dark_blue[1]);
     }
 
     #[test]
