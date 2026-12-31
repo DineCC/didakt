@@ -5,7 +5,8 @@
 var pdf = new PDFDocument(scriptArgs[0]);
 var page = pdf.loadPage(Number(scriptArgs[1]));
 var images = [];
-page.toStructuredText().walk({
+// Without "preserve-images" MuPDF omits image blocks entirely.
+page.toStructuredText("preserve-images").walk({
     onImageBlock: function (bbox) {
         images.push(bbox);
     }
