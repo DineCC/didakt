@@ -6,6 +6,11 @@
 //! original color, so figures and photos do not turn into negatives. The
 //! only adjustment is lifting very dark saturated colors (dark blue links,
 //! dark red rules) enough to stay visible against a dark page.
+//!
+//! Per-pixel rules cannot tell a grayscale photo (or the black background
+//! of a color figure) from body text, so embedded image regions reported
+//! by MuPDF are excluded from recoloring entirely and keep their exact
+//! original pixels.
 
 use image::{DynamicImage, Rgb, Rgba};
 use ratatui::style::Color;
@@ -31,6 +36,22 @@ const FULL_COLOR_SATURATION: f32 = 0.35;
 // its exact original color.
 const MIN_COLOR_LIGHTNESS: f32 = 0.32;
 
+/// An embedded image's rectangle in normalized page coordinates
+/// (0.0..=1.0 on both axes), excluded from recoloring.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ImageRegion {
+    pub(super) left: f32,
+    pub(super) top: f32,
+    pub(super) right: f32,
+    pub(super) bottom: f32,
+}
+
+impl ImageRegion {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+}
+
 /// The two endpoints a page is recolored between: original white maps to
 /// `background`, original black maps to `foreground`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,14 +69,27 @@ impl PageColors {
     }
 
     /// Recolor a rendered page, preserving its dimensions and alpha.
-    pub(super) fn apply(&self, source: &DynamicImage) -> DynamicImage {
+    /// Pixels inside `images` (normalized page coordinates) are copied
+    /// unchanged.
+    pub(super) fn apply(&self, source: &DynamicImage, images: &[ImageRegion]) -> DynamicImage {
         // Gray pixels only depend on their luminance, so cache the axis
         // mapping instead of interpolating per pixel.
         let axis: [[u8; 3]; 256] = std::array::from_fn(|level| self.axis(level as u8));
+        let (width, height) = (source.width().max(1), source.height().max(1));
+        let preserved = |x: u32, y: u32| {
+            let (fx, fy) = (
+                (x as f32 + 0.5) / width as f32,
+                (y as f32 + 0.5) / height as f32,
+            );
+            images.iter().any(|region| region.contains(fx, fy))
+        };
 
         if source.color().has_alpha() {
             let mut image = source.to_rgba8();
-            for pixel in image.pixels_mut() {
+            for (x, y, pixel) in image.enumerate_pixels_mut() {
+                if preserved(x, y) {
+                    continue;
+                }
                 let [red, green, blue, alpha] = pixel.0;
                 let [red, green, blue] = self.map([red, green, blue], &axis);
                 *pixel = Rgba([red, green, blue, alpha]);
@@ -63,8 +97,10 @@ impl PageColors {
             DynamicImage::ImageRgba8(image)
         } else {
             let mut image = source.to_rgb8();
-            for pixel in image.pixels_mut() {
-                *pixel = Rgb(self.map(pixel.0, &axis));
+            for (x, y, pixel) in image.enumerate_pixels_mut() {
+                if !preserved(x, y) {
+                    *pixel = Rgb(self.map(pixel.0, &axis));
+                }
             }
             DynamicImage::ImageRgb8(image)
         }
@@ -178,7 +214,7 @@ mod tests {
 
     fn recolored(colors: PageColors, pixel: [u8; 3]) -> [u8; 3] {
         let source = DynamicImage::ImageRgb8(RgbImage::from_pixel(1, 1, Rgb(pixel)));
-        colors.apply(&source).to_rgb8()[(0, 0)].0
+        colors.apply(&source, &[]).to_rgb8()[(0, 0)].0
     }
 
     #[test]
@@ -239,6 +275,28 @@ mod tests {
     }
 
     #[test]
+    fn image_regions_keep_their_exact_original_pixels() {
+        let colors = didakt();
+        // A figure with a black background: inside the image region the
+        // black stays black instead of becoming foreground-colored.
+        let mut page = RgbImage::from_pixel(4, 2, Rgb([255; 3]));
+        page[(1, 0)] = Rgb([0; 3]);
+        page[(2, 1)] = Rgb([128; 3]);
+        let source = DynamicImage::ImageRgb8(page);
+        let region = ImageRegion {
+            left: 0.25,
+            top: 0.0,
+            right: 0.75,
+            bottom: 1.0,
+        };
+        let output = colors.apply(&source, &[region]).to_rgb8();
+        assert_eq!(output[(0, 0)].0, colors.background);
+        assert_eq!(output[(1, 0)].0, [0; 3]);
+        assert_eq!(output[(2, 1)].0, [128; 3]);
+        assert_eq!(output[(3, 1)].0, colors.background);
+    }
+
+    #[test]
     fn very_dark_saturated_colors_are_lifted_to_stay_visible() {
         let colors = didakt();
         let dark_red = recolored(colors, [120, 10, 10]);
@@ -258,7 +316,7 @@ mod tests {
         let colors = didakt();
         let source =
             DynamicImage::ImageRgba8(RgbaImage::from_pixel(3, 2, Rgba([255, 255, 255, 77])));
-        let output = colors.apply(&source);
+        let output = colors.apply(&source, &[]);
         assert_eq!(output.dimensions(), (3, 2));
         assert_eq!(output.to_rgba8()[(0, 0)].0[3], 77);
         assert_eq!(output.to_rgba8()[(0, 0)].0[..3], colors.background[..]);

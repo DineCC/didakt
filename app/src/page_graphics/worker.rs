@@ -125,7 +125,10 @@ fn prepare_page(
     // toggling dark mode never needs MuPDF to render the page again.
     // Highlights paint afterwards so they stay readable on the dark page.
     let page = match colors {
-        Some(colors) => Arc::new(colors.apply(&raster)),
+        Some(colors) => {
+            let images = raster::image_regions(source, cancelled);
+            Arc::new(colors.apply(&raster, &images))
+        }
         None => Arc::clone(&raster),
     };
     let pixels = marks.paint(&page, key.highlight.and_then(|hit| hit.current));

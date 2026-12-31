@@ -380,6 +380,12 @@ impl PageGraphics {
     /// dark-mode setting. Source rasters keep their original colors, so
     /// repainting does not need MuPDF to render the PDF again.
     pub(super) fn invalidate_pages(&mut self) {
+        // The displayed viewport references prepared pages by key; dropping
+        // the pages without dropping the viewport would leave paint code
+        // expecting pages that no longer exist.
+        self.displayed = None;
+        self.painted_area = Rect::ZERO;
+        self.zoom_preview_until = None;
         for job in &self.jobs {
             job.cancel();
         }
