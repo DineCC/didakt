@@ -1289,7 +1289,8 @@ impl Workspace {
             Some(local_pdfs::Action::Open(paper)) => self.open_local_pdf(paper),
             Some(local_pdfs::Action::Import) => {
                 self.cancel_pending_input();
-                self.local_import = Some(Box::new(local_pdfs::Dialog::new()));
+                let store = self.local_pdfs.store().cloned();
+                self.local_import = Some(Box::new(local_pdfs::Dialog::new(store.as_ref())));
             }
             Some(local_pdfs::Action::Remove(record)) => {
                 self.confirmation = Some(confirmation::Confirmation::remove_local_pdf(&record));

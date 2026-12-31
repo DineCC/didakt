@@ -103,6 +103,22 @@ impl LocalPdfStore {
         self.record_path(digest).exists()
     }
 
+    /// Folder the import browser was last in, so reopening it resumes there.
+    pub(crate) fn last_browse_dir(&self) -> Option<PathBuf> {
+        let text = fs::read_to_string(self.directory.join("browse-dir.txt")).ok()?;
+        let path = PathBuf::from(text.trim());
+        path.is_dir().then_some(path)
+    }
+
+    pub(crate) fn remember_browse_dir(&self, dir: &Path) {
+        if fs::create_dir_all(&self.directory).is_ok() {
+            let _ = fs::write(
+                self.directory.join("browse-dir.txt"),
+                dir.display().to_string(),
+            );
+        }
+    }
+
     /// Validate a source file and read its metadata without copying it.
     pub(crate) fn inspect(source: &Path) -> io::Result<LocalPdfCandidate> {
         let metadata = pdf::inspect_local_pdf(source)?;

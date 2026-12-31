@@ -107,9 +107,15 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "Import local PDF",
-        "Enter / y",
-        "Review file / confirm import",
+        "j/k, Enter, h",
+        "Browse folders, open folder or PDF, go up",
     ),
+    (
+        "Import local PDF",
+        "/, ., Ctrl-L",
+        "Filter by name, show hidden, type a path",
+    ),
+    ("Import local PDF", "y", "Confirm import on the review step"),
     ("Saved papers", "/", "Search title, authors or paper ID"),
     ("Saved papers", "f", "Choose saved subjects"),
     (
