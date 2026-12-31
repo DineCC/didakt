@@ -151,6 +151,8 @@ pub enum AssistantError {
     CopilotAccess,
     OllamaUnavailable,
     OllamaNoModels,
+    CustomBaseUrl,
+    CustomUnreachable,
 }
 
 impl fmt::Display for AssistantError {
@@ -255,6 +257,12 @@ impl fmt::Display for AssistantError {
             Self::OllamaNoModels => {
                 formatter.write_str("No compatible local Ollama models are installed.")
             }
+            Self::CustomBaseUrl => formatter.write_str(
+                "The custom provider base URL is invalid. Use http:// or https:// with a host, for example http://127.0.0.1:8642/v1.",
+            ),
+            Self::CustomUnreachable => formatter.write_str(
+                "Could not reach the custom provider. Check the base URL and that the service (for example the Hermes gateway) is running, then retry.",
+            ),
             Self::ProviderNetwork => formatter
                 .write_str("Could not reach the provider. Check your connection and retry."),
         }

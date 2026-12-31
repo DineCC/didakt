@@ -1023,8 +1023,15 @@ impl Assistant {
         paper_id: &PaperId,
         kind: RequestKind,
         question: String,
-        prompt: AssistantPrompt,
+        mut prompt: AssistantPrompt,
     ) -> Result<(), AssistantError> {
+        // Conversations are keyed by paper, with no UUID of their own. Hash
+        // the paper ID so the custom provider can send a stable session ID
+        // without exposing the raw identifier to the endpoint.
+        prompt.session_id = Some(format!(
+            "didakt-{}",
+            blake3::hash(paper_id.to_string().as_bytes()).to_hex()
+        ));
         let provider = self
             .providers
             .profile

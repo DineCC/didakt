@@ -26,6 +26,9 @@ use crate::paper::PaperId;
 
 use super::Assistant;
 
+#[path = "provider_login_custom_tests.rs"]
+mod custom;
+
 #[path = "provider_login_deepseek_tests.rs"]
 mod deepseek;
 
@@ -693,6 +696,7 @@ fn findings_send_the_saved_api_id_instead_of_the_display_name() {
             instructions: "Summarize the findings.".into(),
             input: "The peak is 500 nanometers.".into(),
             supplied_pages: vec![1],
+            session_id: None,
         };
         let _job = assistant
             .start_findings(std::future::ready(Ok(prompt)))

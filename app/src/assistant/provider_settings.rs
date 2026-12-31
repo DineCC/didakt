@@ -65,7 +65,11 @@ impl ProviderBackends {
                     .request(prompt, Some(&progress), admit_request)
                     .await
             }
-            Provider::OpenAi | Provider::Anthropic | Provider::Gemini | Provider::DeepSeek => {
+            Provider::OpenAi
+            | Provider::Anthropic
+            | Provider::Gemini
+            | Provider::DeepSeek
+            | Provider::Custom => {
                 let key = self.request_key(&profile, path).await?;
 
                 self.api
@@ -117,7 +121,7 @@ impl ProviderBackends {
         let key = self.request_key(&profile, path).await?;
 
         self.api
-            .models(profile.provider, &key, || {
+            .models(profile.provider, profile.base_url.as_deref(), &key, || {
                 lock_current_profile(path, &profile)
             })
             .await
@@ -717,6 +721,7 @@ fn read_logout_record(path: &Path) -> Result<(Provider, String), AssistantError>
         Provider::Anthropic,
         Provider::Gemini,
         Provider::DeepSeek,
+        Provider::Custom,
     ];
     let target = providers
         .into_iter()

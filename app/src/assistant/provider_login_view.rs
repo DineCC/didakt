@@ -59,7 +59,11 @@ impl ProviderDialog {
         let extra = if !self.message.is_empty()
             && matches!(
                 self.step,
-                Step::ChooseMethod | Step::ChooseModel | Step::EnterKey
+                Step::ChooseMethod
+                    | Step::ChooseModel
+                    | Step::EnterKey
+                    | Step::EnterBaseUrl
+                    | Step::EnterModel
             ) {
             ERROR_ROWS
         } else {
@@ -125,6 +129,7 @@ impl ProviderDialog {
                 return body;
             }
             Step::EnterKey if !self.key_rejected => &[("Enter", "Continue"), ("Esc", "Cancel")],
+            Step::EnterBaseUrl | Step::EnterModel => &[("Enter", "Continue"), ("Esc", "Cancel")],
             Step::ChooseModel if self.models.is_empty() => &[("Enter", "Retry"), ("Esc", "Cancel")],
             Step::ChooseProvider
             | Step::ChooseMethod
@@ -228,6 +233,18 @@ impl ProviderDialog {
                 draw_text(frame, body, subject, theme::title(false));
             }
             Step::EnterKey => self.draw_key(frame, body),
+            Step::EnterBaseUrl => self.draw_text_input(
+                frame,
+                body,
+                &self.base_url.clone(),
+                "OpenAI-compatible endpoint, e.g. http://127.0.0.1:8642/v1 for Hermes.",
+            ),
+            Step::EnterModel => self.draw_text_input(
+                frame,
+                body,
+                &self.model_input.clone(),
+                "Model name as the endpoint expects it, e.g. the Hermes profile name.",
+            ),
             _ => self.draw_choices(frame, body, model),
         }
     }
@@ -336,6 +353,8 @@ impl ProviderDialog {
             }
             Step::ChooseMethod => " Choose a sign-in method ",
             Step::EnterKey => " Enter an API key ",
+            Step::EnterBaseUrl => " Enter the base URL ",
+            Step::EnterModel => " Enter a model name ",
             Step::ChooseModel | Step::LoadingModels => " Choose a model ",
             Step::ConnectingCopilot => " GitHub Copilot ",
             Step::ConnectingCodex => " ChatGPT / Codex ",
@@ -417,6 +436,38 @@ impl ProviderDialog {
             &self.message,
             Style::new().fg(theme::ERROR),
         );
+    }
+
+    fn draw_text_input(&self, frame: &mut Frame, body: Rect, value: &str, hint: &str) {
+        // Show the tail so the end of a long URL stays visible while typing.
+        let width = usize::from(body.width.saturating_sub(3));
+        let shown = if value.len() > width {
+            &value[value.len() - width..]
+        } else {
+            value
+        };
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(" › ", theme::focus_rail(true)),
+                Span::styled(shown.to_owned(), theme::title(false)),
+            ])
+            .style(theme::dialog().bg(theme::SELECTION)),
+            Rect {
+                height: body.height.min(1),
+                ..body
+            },
+        );
+        let below = Rect::new(
+            body.x,
+            body.y + body.height.min(1),
+            body.width,
+            body.height.saturating_sub(1),
+        );
+        if self.message.is_empty() {
+            draw_text(frame, below, hint, theme::muted());
+        } else {
+            draw_text(frame, below, &self.message, Style::new().fg(theme::ERROR));
+        }
     }
 
     fn draw_choices(&self, frame: &mut Frame, body: Rect, model: &str) {
@@ -569,7 +620,9 @@ fn dialog_frame_and_keys() {
         Step::ChooseProvider,
         Step::ConfirmFile(0),
         Step::ChooseMethod,
+        Step::EnterBaseUrl,
         Step::EnterKey,
+        Step::EnterModel,
         Step::ConnectingCodex,
         Step::ConnectingCopilot,
         Step::LoadingModels,
@@ -584,6 +637,8 @@ fn dialog_frame_and_keys() {
             Step::ConfirmFile(_) => "Save API key?",
             Step::ChooseMethod => "Choose a sign-in method",
             Step::EnterKey => "Enter an API key",
+            Step::EnterBaseUrl => "Enter the base URL",
+            Step::EnterModel => "Enter a model name",
             Step::ConnectingCodex => "ChatGPT / Codex",
             Step::ConnectingCopilot => "GitHub Copilot",
             Step::LoadingModels | Step::ChooseModel => "Choose a model",

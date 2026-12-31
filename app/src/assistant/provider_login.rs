@@ -18,7 +18,10 @@ use super::commands::Command;
 use super::copilot::{LoginPrompt, SignIn};
 use super::provider::AssistantError;
 use super::provider_api::{codex_models, model_label};
-use super::provider_profile::{KeySource, MAX_API_KEY_BYTES, Profile, Provider, validate_key};
+use super::provider_profile::{
+    KeySource, MAX_API_KEY_BYTES, MAX_BASE_URL_BYTES, MAX_MODEL_BYTES, Profile, Provider,
+    normalize_base_url, valid_custom_model, validate_key,
+};
 use super::provider_settings::{ProviderSettings, admit_login, save_connection};
 
 #[path = "provider_login_view.rs"]
@@ -31,6 +34,7 @@ const PROVIDERS: &[(Provider, &str)] = &[
     (Provider::Gemini, "Google / Gemini"),
     (Provider::DeepSeek, "DeepSeek API"),
     (Provider::Copilot, "GitHub Copilot"),
+    (Provider::Custom, "Custom (OpenAI-compatible)"),
 ];
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -64,7 +68,9 @@ impl Method {
 enum Step {
     ChooseProvider,
     ChooseMethod,
+    EnterBaseUrl,
     EnterKey,
+    EnterModel,
     ConnectingCodex,
     ConnectingCopilot,
     LoadingModels,
@@ -80,6 +86,8 @@ pub(super) struct ProviderDialog {
     provider: Provider,
     key: Zeroizing<String>,
     key_rejected: bool,
+    base_url: String,
+    model_input: String,
     copilot_prompt: Option<LoginPrompt>,
     copilot_account: Option<String>,
     models: Vec<String>,
@@ -117,6 +125,8 @@ impl ProviderDialog {
             provider: Provider::OpenAi,
             key: Zeroizing::new(String::new()),
             key_rejected: false,
+            base_url: String::new(),
+            model_input: String::new(),
             copilot_account: None,
             copilot_prompt: None,
             models: Vec::new(),
@@ -143,7 +153,10 @@ impl ProviderDialog {
     }
 
     pub(super) fn accepts_key_paste(&self) -> bool {
-        self.step == Step::EnterKey
+        matches!(
+            self.step,
+            Step::EnterKey | Step::EnterBaseUrl | Step::EnterModel
+        )
     }
 
     pub(super) fn picking_model(&self) -> bool {
@@ -171,6 +184,10 @@ impl ProviderDialog {
 
         if self.provider == Provider::Codex {
             self.choose_models(codex_models(), settings);
+        } else if self.provider == Provider::Custom {
+            self.base_url = profile.base_url.clone().unwrap_or_default();
+            self.model_input = profile.model.clone();
+            self.step = Step::EnterModel;
         } else {
             self.start_models(settings, runtime);
         }
@@ -191,8 +208,12 @@ impl ProviderDialog {
         match event {
             Event::Paste(text) => {
                 let text = Zeroizing::new(text);
-                if self.accepts_key_paste() {
+                if self.step == Step::EnterKey {
                     self.paste_key(text.trim());
+                } else if self.step == Step::EnterBaseUrl {
+                    self.paste_text(text.trim(), MAX_BASE_URL_BYTES, true);
+                } else if self.step == Step::EnterModel {
+                    self.paste_text(text.trim(), MAX_MODEL_BYTES, false);
                 }
 
                 false
@@ -271,6 +292,8 @@ impl ProviderDialog {
 
         if self.step == Step::EnterKey {
             self.edit_key(key);
+        } else if matches!(self.step, Step::EnterBaseUrl | Step::EnterModel) {
+            self.edit_text(key);
         } else {
             let choosing = matches!(
                 self.step,
@@ -337,6 +360,55 @@ impl ProviderDialog {
         self.message.clear();
     }
 
+    fn text_field(&mut self) -> &mut String {
+        if self.step == Step::EnterBaseUrl {
+            &mut self.base_url
+        } else {
+            &mut self.model_input
+        }
+    }
+
+    fn edit_text(&mut self, key: KeyEvent) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return;
+        }
+        let limit = if self.step == Step::EnterBaseUrl {
+            MAX_BASE_URL_BYTES
+        } else {
+            MAX_MODEL_BYTES
+        };
+        match key.code {
+            KeyCode::Backspace => {
+                self.text_field().pop();
+            }
+            KeyCode::Char(character)
+                if character.is_ascii_graphic() && self.text_field().len() < limit =>
+            {
+                self.text_field().push(character);
+            }
+            _ => return,
+        }
+        self.message.clear();
+    }
+
+    fn paste_text(&mut self, text: &str, limit: usize, url: bool) {
+        if text.len() > limit || !text.bytes().all(|byte| byte.is_ascii_graphic()) {
+            self.message = "No spaces or line breaks.".into();
+            return;
+        }
+        let field = if url {
+            &mut self.base_url
+        } else {
+            &mut self.model_input
+        };
+        field.clear();
+        field.push_str(text);
+        self.message.clear();
+    }
+
     fn reject_key(&mut self, message: &str) {
         self.key.zeroize();
         self.key_rejected = true;
@@ -397,13 +469,38 @@ impl ProviderDialog {
                     Provider::Anthropic | Provider::Gemini | Provider::DeepSeek => {
                         self.step = Step::EnterKey;
                     }
+                    Provider::Custom => {
+                        if let Ok(profile) = &settings.profile
+                            && profile.provider == Provider::Custom
+                        {
+                            self.base_url = profile.base_url.clone().unwrap_or_default();
+                            self.model_input = profile.model.clone();
+                        }
+                        self.step = Step::EnterBaseUrl;
+                    }
                     Provider::Codex | Provider::Disconnected => {
                         unreachable!("not in provider list")
                     }
                 }
             }
             Step::ChooseMethod => self.activate_method(settings, runtime),
-            Step::EnterKey if !self.key_rejected => self.start_models(settings, runtime),
+            Step::EnterBaseUrl => match normalize_base_url(&self.base_url) {
+                Some(url) => {
+                    self.base_url = url;
+                    self.message.clear();
+                    self.step = Step::EnterKey;
+                }
+                None => self.message = AssistantError::CustomBaseUrl.to_string(),
+            },
+            Step::EnterKey if !self.key_rejected => {
+                if self.provider == Provider::Custom {
+                    self.message.clear();
+                    self.step = Step::EnterModel;
+                } else {
+                    self.start_models(settings, runtime);
+                }
+            }
+            Step::EnterModel => self.activate_custom_model(settings, runtime),
             Step::ChooseModel => self.select_model(settings, runtime),
             Step::ConfirmFile(index) => {
                 if self.selected == 0 {
@@ -453,6 +550,51 @@ impl ProviderDialog {
         });
         job.prompt = Some(receiver);
         self.job = Some(job);
+    }
+
+    fn activate_custom_model(&mut self, settings: &ProviderSettings, runtime: &Runtime) {
+        if !valid_custom_model(&self.model_input) {
+            self.message =
+                "Enter a model name using letters, digits, and - . _ / : characters.".into();
+            return;
+        }
+        self.message.clear();
+
+        if self.command == Command::Model {
+            let Ok(active) = &settings.profile else {
+                self.recover(AssistantError::ProviderPreferences);
+                return;
+            };
+            let profile = Profile {
+                model: self.model_input.clone(),
+                ..active.clone()
+            };
+            self.save(profile, settings, runtime);
+            return;
+        }
+
+        // Verify reachability and the key against /models before saving.
+        // The typed model name wins even if the endpoint lists another ID
+        // (Hermes advertises its profile name, aliases may differ).
+        self.step = Step::LoadingModels;
+        let backends = settings.backends.clone();
+        let previous = settings.profile.clone();
+        let path = settings.path.clone();
+        let base_url = self.base_url.clone();
+        let key = SecretString::from(self.key.to_string());
+        self.job = Some(LoginJob::spawn(runtime, async move {
+            validate_key(&key)?;
+            match backends
+                .api
+                .models(Provider::Custom, Some(&base_url), &key, || {
+                    admit_login(path.as_deref(), &previous)
+                })
+                .await
+            {
+                Ok(_) | Err(AssistantError::NoProviderModels) => Ok(Outcome::CustomVerified),
+                Err(error) => Err(error),
+            }
+        }));
     }
 
     fn start_models(&mut self, settings: &ProviderSettings, runtime: &Runtime) {
@@ -505,7 +647,9 @@ impl ProviderDialog {
 
             let models = backends
                 .api
-                .models(provider, &key, || admit_login(path.as_deref(), &previous))
+                .models(provider, None, &key, || {
+                    admit_login(path.as_deref(), &previous)
+                })
                 .await?;
 
             Ok(Outcome::Models(models))
@@ -620,6 +764,11 @@ impl ProviderDialog {
 
         match result {
             Ok(Outcome::Models(models)) => self.choose_models(models, settings),
+            Ok(Outcome::CustomVerified) => {
+                let mut profile = Profile::new(Provider::Custom, &self.model_input.clone());
+                profile.base_url = Some(self.base_url.clone());
+                self.save(profile, settings, runtime);
+            }
             Ok(Outcome::CopilotSignedIn(account)) => {
                 self.copilot_account = Some(account);
                 self.start_models(settings, runtime);
@@ -678,6 +827,7 @@ impl ProviderDialog {
 
         self.step = match self.step {
             Step::ConnectingCodex | Step::ConnectingCopilot => Step::ChooseMethod,
+            Step::LoadingModels if self.provider == Provider::Custom => Step::EnterModel,
             Step::LoadingModels
                 if self.command == Command::Login && self.provider.key_variable().is_some() =>
             {
@@ -716,6 +866,7 @@ fn connection_message(profile: &Profile, warning: Option<AssistantError>) -> Str
 }
 
 enum Outcome {
+    CustomVerified,
     CodexVerified,
     CopilotSignedIn(String),
     Models(Vec<String>),

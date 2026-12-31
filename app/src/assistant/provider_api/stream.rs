@@ -41,6 +41,7 @@ pub(super) async fn read_answer(
     let events = chunks.eventsource();
     pin_mut!(events);
     let mut deepseek = super::deepseek::Stream::default();
+    let mut custom = super::custom::Stream::default();
     let mut gemini = String::new();
     let mut anthropic = AnthropicStream::default();
 
@@ -49,6 +50,19 @@ pub(super) async fn read_answer(
             EventStreamError::Transport(error) => error,
             _ => AssistantError::InvalidReply,
         })?;
+        if profile.provider == Provider::Custom {
+            // Hermes interleaves named events such as hermes.tool.progress;
+            // only unnamed/message events carry Chat Completions chunks.
+            // Keepalive comment lines never reach this parser.
+            if !event.event.is_empty() && event.event != "message" {
+                continue;
+            }
+            if let Some(answer) = custom.event(&event.data, progress)? {
+                return Ok(answer);
+            }
+            continue;
+        }
+
         // DeepSeek ends with a non-JSON sentinel after the final JSON chunk.
         if profile.provider == Provider::DeepSeek {
             if let Some(answer) = deepseek.event(&event.data, &profile.model, progress)? {

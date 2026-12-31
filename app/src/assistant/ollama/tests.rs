@@ -343,6 +343,7 @@ fn prompt() -> AssistantPrompt {
         instructions: "Use only the supplied paper.".into(),
         input: "Which site? Page 1: Ridge site.".into(),
         supplied_pages: vec![1],
+        session_id: None,
     }
 }
 
