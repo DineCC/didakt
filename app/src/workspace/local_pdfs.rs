@@ -3,7 +3,7 @@
 //! `crate::local_pdfs`); this module is only the list and import dialog.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -224,10 +224,12 @@ impl Section {
 }
 
 enum Step {
+    Browse,
     Path,
     Review {
         candidate: Box<LocalPdfCandidate>,
         already_imported: bool,
+        from_browse: bool,
     },
 }
 
@@ -239,37 +241,209 @@ pub(super) enum DialogOutcome {
     },
 }
 
+struct Entry {
+    name: String,
+    path: PathBuf,
+    is_dir: bool,
+    size: u64,
+}
+
+/// Folders and PDFs in `dir`, folders first, each group sorted by name
+/// (case-insensitive). Other files are hidden to keep the list scannable;
+/// the dialog says so. Dotfiles are hidden unless `show_hidden`.
+fn read_entries(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        // Follow symlinks; skip anything unreadable or broken.
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let is_dir = metadata.is_dir();
+        let is_pdf = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+        if !is_dir && !is_pdf {
+            continue;
+        }
+        entries.push(Entry {
+            name,
+            path,
+            is_dir,
+            size: metadata.len(),
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(entries)
+}
+
+fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut size = bytes as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{size:.1} {}", UNITS[unit])
+    }
+}
+
+fn display_dir(dir: &Path) -> String {
+    if let Some(home) = std::env::home_dir() {
+        if dir == home {
+            return "~".into();
+        }
+        if let Ok(relative) = dir.strip_prefix(&home) {
+            return format!("~/{}", relative.display());
+        }
+    }
+    dir.display().to_string()
+}
+
 pub(super) struct Dialog {
     path: TextArea<'static>,
     step: Step,
     error: Option<String>,
     targets: Cell<(Rect, Rect, Rect)>, // path, submit, back
     first_column: Cell<usize>,
+    dir: PathBuf,
+    entries: Vec<Entry>,
+    selected: usize,
+    show_hidden: bool,
+    filter: String,
+    filtering: bool,
+    hits: RefCell<Vec<(usize, Rect)>>,
 }
 
 impl Dialog {
-    pub(super) fn new() -> Self {
-        Self {
+    pub(super) fn new(store: Option<&LocalPdfStore>) -> Self {
+        let start = store
+            .and_then(|store| store.last_browse_dir())
+            .or_else(std::env::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        Self::browse_at(start)
+    }
+
+    fn browse_at(dir: PathBuf) -> Self {
+        let mut dialog = Self {
             path: field(""),
-            step: Step::Path,
+            step: Step::Browse,
             error: None,
             targets: Cell::default(),
             first_column: Cell::default(),
+            dir,
+            entries: Vec::new(),
+            selected: 0,
+            show_hidden: false,
+            filter: String::new(),
+            filtering: false,
+            hits: RefCell::new(Vec::new()),
+        };
+        if let Err(error) = dialog.reload() {
+            // Remembered folder may have become unreadable; fall back home.
+            if let Some(home) = std::env::home_dir()
+                && home != dialog.dir
+            {
+                dialog.dir = home;
+                if dialog.reload().is_ok() {
+                    return dialog;
+                }
+            }
+            dialog.error = Some(error);
+        }
+        dialog
+    }
+
+    fn reload(&mut self) -> Result<(), String> {
+        match read_entries(&self.dir, self.show_hidden) {
+            Ok(entries) => {
+                self.entries = entries;
+                self.selected = self.selected.min(self.visible().len().saturating_sub(1));
+                Ok(())
+            }
+            Err(error) => Err(format!("Cannot read {}: {error}", display_dir(&self.dir))),
+        }
+    }
+
+    fn visible(&self) -> Vec<usize> {
+        let filter = self.filter.to_lowercase();
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| filter.is_empty() || entry.name.to_lowercase().contains(&filter))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn selected_entry(&self) -> Option<&Entry> {
+        self.visible()
+            .get(self.selected)
+            .map(|index| &self.entries[*index])
+    }
+
+    fn go_to(&mut self, dir: PathBuf, store: Option<&LocalPdfStore>) {
+        let previous = std::mem::replace(&mut self.dir, dir);
+        self.filter.clear();
+        self.filtering = false;
+        self.selected = 0;
+        match self.reload() {
+            Ok(()) => {
+                self.error = None;
+                if let Some(store) = store {
+                    store.remember_browse_dir(&self.dir);
+                }
+            }
+            Err(error) => {
+                // Stay where we were, e.g. a folder without permission.
+                self.dir = previous;
+                let _ = self.reload();
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn activate(&mut self, store: Option<&LocalPdfStore>) {
+        let Some(entry) = self.selected_entry() else {
+            return;
+        };
+        let (path, is_dir) = (entry.path.clone(), entry.is_dir);
+        if is_dir {
+            self.go_to(path, store);
+        } else {
+            self.review_path(path, store, true);
         }
     }
 
     pub(super) fn paste(&mut self, text: &str) -> bool {
-        if !matches!(self.step, Step::Path) {
-            return false;
+        match self.step {
+            Step::Review { .. } => false,
+            Step::Browse | Step::Path => {
+                if text.contains(char::is_control) {
+                    self.error = Some("Use a single path without control characters".into());
+                    return true;
+                }
+                // Pasting a path jumps straight to path entry.
+                self.step = Step::Path;
+                self.error = None;
+                self.path = field(text.trim());
+                align_caret(&mut self.path);
+                true
+            }
         }
-        if text.contains(char::is_control) {
-            self.error = Some("Use a single path without control characters".into());
-            return true;
-        }
-        self.error = None;
-        let inserted = self.path.insert_str(text.trim());
-        align_caret(&mut self.path);
-        inserted
     }
 
     pub(super) fn key(
@@ -277,43 +451,150 @@ impl Dialog {
         key: KeyEvent,
         store: Option<&LocalPdfStore>,
     ) -> Option<DialogOutcome> {
-        if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
-            match (&self.step, key.code) {
-                (_, KeyCode::Esc) => {
-                    return Some(match self.step {
-                        Step::Path => DialogOutcome::Close,
-                        Step::Review { .. } => {
-                            self.step = Step::Path;
-                            self.error = None;
-                            return None;
-                        }
-                    });
+        match self.step {
+            Step::Browse => self.browse_key(key, store),
+            Step::Path => self.path_key(key, store),
+            Step::Review { .. } => {
+                if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
+                    match key.code {
+                        KeyCode::Esc => self.back_from_review(),
+                        KeyCode::Char('y') => return self.import(store),
+                        _ => {}
+                    }
                 }
-                (Step::Review { .. }, KeyCode::Char('y')) => return self.import(store),
-                (Step::Path, KeyCode::Enter) => {
+                None
+            }
+        }
+    }
+
+    fn back_from_review(&mut self) {
+        if let Step::Review { from_browse, .. } = self.step {
+            self.step = if from_browse {
+                Step::Browse
+            } else {
+                Step::Path
+            };
+            self.error = None;
+        }
+    }
+
+    fn browse_key(
+        &mut self,
+        key: KeyEvent,
+        store: Option<&LocalPdfStore>,
+    ) -> Option<DialogOutcome> {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        if key.code == KeyCode::Char('l') && key.modifiers == KeyModifiers::CONTROL {
+            self.step = Step::Path;
+            self.error = None;
+            return None;
+        }
+        if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
+            return None;
+        }
+        let count = self.visible().len();
+        match key.code {
+            KeyCode::Esc => {
+                if self.filtering || !self.filter.is_empty() {
+                    self.filter.clear();
+                    self.filtering = false;
+                    self.selected = 0;
+                    None
+                } else {
+                    Some(DialogOutcome::Close)
+                }
+            }
+            KeyCode::Enter => {
+                if self.filtering {
+                    self.filtering = false;
+                } else {
+                    self.activate(store);
+                }
+                None
+            }
+            KeyCode::Char('/') if !self.filtering => {
+                self.filtering = true;
+                None
+            }
+            KeyCode::Backspace if self.filtering => {
+                self.filter.pop();
+                self.selected = 0;
+                None
+            }
+            KeyCode::Backspace | KeyCode::Left => {
+                if let Some(parent) = self.dir.parent().map(Path::to_owned) {
+                    self.go_to(parent, store);
+                }
+                None
+            }
+            KeyCode::Char('h') if !self.filtering => {
+                if let Some(parent) = self.dir.parent().map(Path::to_owned) {
+                    self.go_to(parent, store);
+                }
+                None
+            }
+            KeyCode::Right => {
+                if matches!(self.selected_entry(), Some(entry) if entry.is_dir) {
+                    self.activate(store);
+                }
+                None
+            }
+            KeyCode::Char('l') if !self.filtering => {
+                if matches!(self.selected_entry(), Some(entry) if entry.is_dir) {
+                    self.activate(store);
+                }
+                None
+            }
+            KeyCode::Char('.') if !self.filtering => {
+                self.show_hidden = !self.show_hidden;
+                self.selected = 0;
+                if let Err(error) = self.reload() {
+                    self.error = Some(error);
+                }
+                None
+            }
+            KeyCode::Char(ch) if self.filtering => {
+                self.filter.push(ch);
+                self.selected = 0;
+                None
+            }
+            _ => {
+                if count > 0 {
+                    self.selected = move_list_selection(key.code, self.selected, count, 10);
+                }
+                None
+            }
+        }
+    }
+
+    fn path_key(&mut self, key: KeyEvent, store: Option<&LocalPdfStore>) -> Option<DialogOutcome> {
+        if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.step = Step::Browse;
+                    self.error = None;
+                    return None;
+                }
+                KeyCode::Enter => {
                     self.review(store);
                     return None;
                 }
                 _ => {}
             }
         }
-        if matches!(self.step, Step::Path) {
-            self.error = None;
-            if key.code == KeyCode::Char('a') && key.modifiers == KeyModifiers::CONTROL {
-                self.path.select_all();
-            } else {
-                edit_field(&mut self.path, key);
-                align_caret(&mut self.path);
-            }
+        self.error = None;
+        if key.code == KeyCode::Char('a') && key.modifiers == KeyModifiers::CONTROL {
+            self.path.select_all();
+        } else {
+            edit_field(&mut self.path, key);
+            align_caret(&mut self.path);
         }
         None
     }
 
     fn review(&mut self, store: Option<&LocalPdfStore>) {
-        let Some(store) = store else {
-            self.error = Some("Library is unavailable".into());
-            return;
-        };
         let mut path = PathBuf::from(value(&self.path).trim());
         if path.as_os_str().is_empty() {
             self.error = Some("Enter a PDF file path".into());
@@ -324,13 +605,25 @@ impl Dialog {
         {
             path = home.join(relative);
         }
+        self.review_path(path, store, false);
+    }
+
+    fn review_path(&mut self, path: PathBuf, store: Option<&LocalPdfStore>, from_browse: bool) {
+        let Some(store) = store else {
+            self.error = Some("Library is unavailable".into());
+            return;
+        };
         match LocalPdfStore::inspect(&path) {
             Ok(candidate) => {
                 let already_imported = store.contains(&candidate.digest);
                 self.error = None;
+                if let Some(parent) = path.parent() {
+                    store.remember_browse_dir(parent);
+                }
                 self.step = Step::Review {
                     candidate: Box::new(candidate),
                     already_imported,
+                    from_browse,
                 };
             }
             Err(error) => {
@@ -359,7 +652,7 @@ impl Dialog {
             }),
             Err(error) => {
                 self.error = Some(error.to_string());
-                self.step = Step::Path;
+                self.back_from_review();
                 None
             }
         }
@@ -370,29 +663,67 @@ impl Dialog {
         mouse: MouseEvent,
         store: Option<&LocalPdfStore>,
     ) -> Option<DialogOutcome> {
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
-            return None;
-        }
         let point = Position::new(mouse.column, mouse.row);
         let (path, submit, back) = self.targets.get();
+        match mouse.kind {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                if matches!(self.step, Step::Browse) {
+                    let count = self.visible().len();
+                    if count > 0 {
+                        self.selected = if mouse.kind == MouseEventKind::ScrollDown {
+                            (self.selected + 1).min(count - 1)
+                        } else {
+                            self.selected.saturating_sub(1)
+                        };
+                    }
+                }
+                return None;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return None,
+        }
         if back.contains(point) {
             return match self.step {
-                Step::Path => Some(DialogOutcome::Close),
-                Step::Review { .. } => {
-                    self.step = Step::Path;
+                Step::Browse => Some(DialogOutcome::Close),
+                Step::Path => {
+                    self.step = Step::Browse;
                     self.error = None;
+                    None
+                }
+                Step::Review { .. } => {
+                    self.back_from_review();
                     None
                 }
             };
         }
         if submit.contains(point) {
             return match self.step {
+                Step::Browse => {
+                    self.activate(store);
+                    None
+                }
                 Step::Path => {
                     self.review(store);
                     None
                 }
                 Step::Review { .. } => self.import(store),
             };
+        }
+        if matches!(self.step, Step::Browse) {
+            let hit = self
+                .hits
+                .borrow()
+                .iter()
+                .find(|(_, bounds)| bounds.contains(point))
+                .map(|(index, _)| *index);
+            if let Some(index) = hit {
+                let already = index == self.selected;
+                self.selected = index;
+                if already {
+                    self.activate(store);
+                }
+            }
+            return None;
         }
         if path.contains(point) && matches!(self.step, Step::Path) {
             place_caret(&mut self.path, path, point, self.first_column.get());
@@ -406,13 +737,17 @@ impl Dialog {
     }
 
     pub(super) fn draw(&self, frame: &mut Frame) {
-        let (title, height) = match self.step {
-            Step::Path => (" Import local PDF ", 10),
-            Step::Review { .. } => (" Review local PDF import ", 14),
+        self.hits.borrow_mut().clear();
+        let (title, width, height) = match self.step {
+            Step::Browse => (" Import local PDF ", 84, 26),
+            Step::Path => (" Import local PDF ", 72, 10),
+            Step::Review { .. } => (" Review local PDF import ", 72, 14),
         };
-        let area = frame
-            .area()
-            .centered(Constraint::Length(72), Constraint::Length(height));
+        let frame_area = frame.area();
+        let area = frame_area.centered(
+            Constraint::Length(width.min(frame_area.width)),
+            Constraint::Length(height.min(frame_area.height)),
+        );
         let block = Block::bordered()
             .border_style(theme::focus_rail(true))
             .style(theme::dialog())
@@ -446,6 +781,15 @@ impl Dialog {
         };
 
         match &self.step {
+            Step::Browse => {
+                self.draw_browser(frame, body);
+                targets.1 = button(frame, "Enter", "Open", false);
+                button(frame, "h", "Up", false);
+                button(frame, "/", "Filter", false);
+                button(frame, ".", "Hidden", false);
+                button(frame, "Ctrl-L", "Path", false);
+                targets.2 = button(frame, "Esc", "Cancel", false);
+            }
             Step::Path => {
                 frame.render_widget(Line::styled("PDF file", theme::title(true)), body);
                 let gap = if body.height >= 5 { 2 } else { 1 };
@@ -462,11 +806,12 @@ impl Dialog {
                 };
                 frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: false }), feedback);
                 targets.1 = button(frame, "Enter", "Review", false);
-                targets.2 = button(frame, "Esc", "Cancel", false);
+                targets.2 = button(frame, "Esc", "Browse", false);
             }
             Step::Review {
                 candidate,
                 already_imported,
+                ..
             } => {
                 let mut lines = vec![
                     Line::styled(candidate.title.clone(), theme::title(true)),
@@ -514,6 +859,98 @@ impl Dialog {
             }
         }
         self.targets.set(targets);
+    }
+
+    fn draw_browser(&self, frame: &mut Frame, body: Rect) {
+        let width = usize::from(body.width);
+        frame.render_widget(
+            Line::styled(truncate(&display_dir(&self.dir), width), theme::title(true)),
+            body,
+        );
+        let mut rows = view::below_header(body, 1);
+        if self.filtering || !self.filter.is_empty() {
+            let label = format!("/{}{}", self.filter, if self.filtering { "▏" } else { "" });
+            frame.render_widget(Line::styled(truncate(&label, width), theme::muted()), rows);
+            rows = view::below_header(rows, 1);
+        }
+        // Reserve the last row for the note/error line.
+        let note = Rect {
+            y: body.bottom().saturating_sub(1),
+            height: 1,
+            ..body
+        };
+        let list = Rect {
+            height: note.y.saturating_sub(rows.y),
+            ..rows
+        };
+        let visible = self.visible();
+        if visible.is_empty() {
+            let message = if self.filter.is_empty() {
+                "No folders or PDFs here"
+            } else {
+                "Nothing matches the filter"
+            };
+            frame.render_widget(Line::styled(message, theme::muted()), list);
+        } else if list.height > 0 {
+            let capacity = usize::from(list.height);
+            let start = self
+                .selected
+                .saturating_sub(capacity - 1)
+                .min(visible.len().saturating_sub(capacity.min(visible.len())));
+            for (offset, index) in visible[start..].iter().take(capacity).enumerate() {
+                let entry = &self.entries[*index];
+                let row = Rect::new(list.x, list.y + offset as u16, list.width, 1);
+                self.hits.borrow_mut().push((start + offset, row));
+                let selected = start + offset == self.selected;
+                if selected {
+                    frame
+                        .buffer_mut()
+                        .set_style(row, Style::new().bg(theme::SELECTION));
+                }
+                let style = if selected {
+                    theme::title(true)
+                } else if entry.is_dir {
+                    theme::title(false)
+                } else {
+                    Style::new()
+                };
+                let label = if entry.is_dir {
+                    format!("{}/", entry.name)
+                } else {
+                    entry.name.clone()
+                };
+                let size = if entry.is_dir {
+                    String::new()
+                } else {
+                    format_size(entry.size)
+                };
+                let label_width = width.saturating_sub(size.len() + 2);
+                let line = Line::from(vec![
+                    Span::styled(truncate(&label, label_width), style),
+                    Span::styled(
+                        format!(
+                            "{:>width$}",
+                            size,
+                            width =
+                                width.saturating_sub(truncate(&label, label_width).chars().count())
+                        ),
+                        Style::new().fg(theme::METADATA),
+                    ),
+                ]);
+                frame.render_widget(line, row);
+            }
+        }
+        let message = match &self.error {
+            Some(error) => Line::styled(truncate(error, width), theme::attention(true)),
+            None => Line::styled(
+                truncate(
+                    "Showing folders and PDFs only. The PDF is copied into the library.",
+                    width,
+                ),
+                theme::muted(),
+            ),
+        };
+        frame.render_widget(message, note);
     }
 }
 
@@ -580,6 +1017,98 @@ mod tests {
             section.key(KeyCode::Char('x')),
             Some(Action::Remove(_))
         ));
+    }
+
+    fn press(dialog: &mut Dialog, code: KeyCode, store: Option<&LocalPdfStore>) {
+        assert!(
+            dialog
+                .key(KeyEvent::new(code, KeyModifiers::NONE), store,)
+                .is_none()
+        );
+    }
+
+    fn names(dialog: &Dialog) -> Vec<&str> {
+        dialog
+            .visible()
+            .iter()
+            .map(|index| dialog.entries[*index].name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn browser_lists_folders_then_pdfs_and_navigates() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("papers")).unwrap();
+        std::fs::create_dir(root.path().join(".hidden")).unwrap();
+        std::fs::write(root.path().join("b.pdf"), b"%PDF-").unwrap();
+        std::fs::write(root.path().join("A.PDF"), b"%PDF-").unwrap();
+        std::fs::write(root.path().join("notes.txt"), b"hi").unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("website/static/papers/0006368.pdf"),
+            root.path().join("papers/paper.pdf"),
+        )
+        .unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let store = LocalPdfStore::new(library.path());
+
+        let mut dialog = Dialog::browse_at(root.path().to_owned());
+        assert_eq!(names(&dialog), ["papers", "A.PDF", "b.pdf"]);
+        // Hidden toggle reveals dotfolders.
+        press(&mut dialog, KeyCode::Char('.'), Some(&store));
+        assert_eq!(names(&dialog), [".hidden", "papers", "A.PDF", "b.pdf"]);
+        press(&mut dialog, KeyCode::Char('.'), Some(&store));
+
+        // Filter narrows by name; Esc clears it instead of closing.
+        press(&mut dialog, KeyCode::Char('/'), Some(&store));
+        press(&mut dialog, KeyCode::Char('b'), Some(&store));
+        assert_eq!(names(&dialog), ["b.pdf"]);
+        press(&mut dialog, KeyCode::Esc, Some(&store));
+        assert_eq!(names(&dialog), ["papers", "A.PDF", "b.pdf"]);
+
+        // Enter the folder, select the PDF, land on review; Esc returns.
+        press(&mut dialog, KeyCode::Enter, Some(&store));
+        assert_eq!(dialog.dir, root.path().join("papers"));
+        assert_eq!(names(&dialog), ["paper.pdf"]);
+        assert_eq!(store.last_browse_dir(), Some(dialog.dir.clone()));
+        press(&mut dialog, KeyCode::Enter, Some(&store));
+        assert!(matches!(dialog.step, Step::Review { .. }));
+        press(&mut dialog, KeyCode::Esc, Some(&store));
+        assert!(matches!(dialog.step, Step::Browse));
+        // h goes back up.
+        press(&mut dialog, KeyCode::Char('h'), Some(&store));
+        assert_eq!(dialog.dir, root.path());
+    }
+
+    #[test]
+    fn browser_stays_put_on_unreadable_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut dialog = Dialog::browse_at(root.path().to_owned());
+        // Root can read anything; only assert when permissions bite.
+        if std::fs::read_dir(&locked).is_err() {
+            press(&mut dialog, KeyCode::Enter, None);
+            assert_eq!(dialog.dir, root.path());
+            assert!(dialog.error.is_some());
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn browser_resumes_at_remembered_folder() {
+        let library = tempfile::tempdir().unwrap();
+        let store = LocalPdfStore::new(library.path());
+        let elsewhere = tempfile::tempdir().unwrap();
+        store.remember_browse_dir(elsewhere.path());
+        let dialog = Dialog::new(Some(&store));
+        assert_eq!(dialog.dir, elsewhere.path());
+        // A remembered folder that vanished falls back to home.
+        store.remember_browse_dir(Path::new("/nonexistent-didakt-dir"));
+        assert_eq!(store.last_browse_dir(), None);
+        let dialog = Dialog::new(Some(&store));
+        assert_eq!(dialog.dir, std::env::home_dir().unwrap());
     }
 
     #[test]
