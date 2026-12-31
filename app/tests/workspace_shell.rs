@@ -1222,7 +1222,7 @@ fn general_settings_scroll_resize_cancel_and_reopen_per_library() {
     let mut workspace = open(profile.path());
     prefix(&mut workspace, 's');
     let initial = text(&draw(&workspace, 80, 24));
-    for value in ["● On", "● Fit width", "‹ Intermediate ›"] {
+    for value in ["● On", "‹ Fit width ›", "‹ Intermediate ›"] {
         assert!(initial.contains(value), "{initial}");
     }
 
@@ -1266,7 +1266,7 @@ fn general_settings_scroll_resize_cancel_and_reopen_per_library() {
     let mut restored = open(profile.path());
     prefix(&mut restored, 's');
     let saved = text(&draw(&restored, 60, 18));
-    for value in ["● Off", "● Fit page", "‹ Advanced ›"] {
+    for value in ["● Off", "‹ Fit page ›", "‹ Advanced ›"] {
         assert!(saved.contains(value), "{saved}");
     }
 

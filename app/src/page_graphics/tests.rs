@@ -42,7 +42,7 @@ fn initial_fit_only_changes_new_viewports() {
     let pdf = load_fixture();
     let mut graphics = PageGraphics::default();
     graphics.update_layout(VIEWPORT, &pdf.document, 1);
-    graphics.set_initial_fit_page(true);
+    graphics.set_initial_fit(super::InitialFit::Page);
     graphics.update_layout(VIEWPORT, &pdf.document, 1);
     let saved = graphics.take_viewport().unwrap();
     assert!(saved.layout.zoom == Zoom::default());
@@ -414,6 +414,25 @@ fn selection_hits_respect_both_crops_at_a_narrow_seam() {
         assert_eq!(hit.cell.x, 9);
         assert_eq!(hit.cell.y, 0);
     }
+}
+
+#[test]
+fn fit_text_width_fills_the_window_with_the_content_span() {
+    let area = Size::new(100, 40);
+    let cell = FontSize::new(10, 20);
+    let pages = [crate::pdf::PageDimensions {
+        height_over_width: 1.4,
+    }];
+    // Content occupies the middle 80% of the page width.
+    let layout = DocumentLayout::new(area, cell, &pages, Zoom::fit_text_width((0.1, 0.9)), false);
+    let key = layout.key(1).unwrap();
+    assert_eq!(key.cells.width, 125);
+    assert_eq!(layout.left_fraction, 0.1);
+    // Percent stays relative to fit width (100 columns here).
+    assert_eq!(layout.zoom_percent(1), 125);
+    // Zoom keys continue from the fitted scale.
+    assert_eq!(layout.step_zoom(1, true), Zoom::Percent(130));
+    assert_eq!(layout.step_zoom(1, false), Zoom::Percent(120));
 }
 
 #[test]

@@ -329,6 +329,13 @@ impl PdfDocument {
         self.geometry.links.get(page - 1).map_or(&[], Vec::as_slice)
     }
 
+    /// Typical horizontal content span as page-width fractions. The median
+    /// across pages keeps one scale for the whole document, so font size
+    /// does not jump between pages with different margins.
+    pub(crate) fn content_span(&self) -> Option<(f64, f64)> {
+        median_span(&self.geometry.content_spans)
+    }
+
     /// Assistant evidence in physical page order. Empty pages keep their original index.
     pub fn pages(&self) -> &[String] {
         self.pages_if(|| true).unwrap_or_default()
@@ -498,6 +505,8 @@ pub(crate) struct PageDimensions {
 struct PageGeometry {
     dimensions: Vec<PageDimensions>,
     links: Vec<Vec<InternalLink>>,
+    // Per-page horizontal content span as page-width fractions, when detected.
+    content_spans: Vec<Option<(f64, f64)>>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -585,6 +594,7 @@ fn read_page_dimensions(path: &Path) -> io::Result<PageGeometry> {
 fn read_open_geometry(file: fs::File, path: &Path) -> io::Result<PageGeometry> {
     let mut script = page_bounds_script()?;
     script.write_all(include_bytes!("pdf/links.js"))?;
+    script.write_all(include_bytes!("pdf/content_bounds.js"))?;
     let mut command = Command::new("mutool");
     command.arg("run").arg(script.path());
 
@@ -656,8 +666,32 @@ fn parse_page_dimensions(output: std::process::Output) -> io::Result<PageGeometr
         .next()
         .and_then(|line| serde_json::from_slice(line).ok())
         .unwrap_or_default();
+    // Content spans only drive the fit-text-width zoom. A missing or damaged
+    // line falls back to plain fit width instead of failing the open.
+    let content_spans: Vec<Option<(f64, f64)>> = lines
+        .next()
+        .and_then(|line| serde_json::from_slice(line).ok())
+        .unwrap_or_default();
 
-    Ok(PageGeometry { dimensions, links })
+    Ok(PageGeometry {
+        dimensions,
+        links,
+        content_spans,
+    })
+}
+
+fn median_span(spans: &[Option<(f64, f64)>]) -> Option<(f64, f64)> {
+    let mut lefts: Vec<f64> = spans.iter().flatten().map(|span| span.0).collect();
+    let mut rights: Vec<f64> = spans.iter().flatten().map(|span| span.1).collect();
+    if lefts.is_empty() {
+        return None;
+    }
+    let median = |values: &mut Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    let span = (median(&mut lefts), median(&mut rights));
+    (span.1 - span.0 >= 0.3 && span.0 >= 0.0 && span.1 <= 1.0).then_some(span)
 }
 
 fn page_bounds_error(details: &str) -> io::Error {
@@ -1176,6 +1210,30 @@ mod tests {
     use std::num::NonZeroU32;
 
     use super::*;
+
+    #[test]
+    fn median_content_span_ignores_outlier_pages() {
+        let spans = vec![
+            Some((0.05, 0.95)),
+            Some((0.1, 0.9)),
+            None,
+            Some((0.1, 0.88)),
+            Some((0.12, 0.87)),
+            Some((0.0, 1.0)),
+        ];
+        assert_eq!(median_span(&spans), Some((0.1, 0.9)));
+        assert_eq!(median_span(&[None, None]), None);
+        assert_eq!(median_span(&[Some((0.45, 0.55))]), None);
+    }
+
+    #[test]
+    fn content_spans_come_from_mupdf_structured_text() {
+        let geometry =
+            read_page_dimensions(Path::new("app/tests/fixtures/reading-order.pdf")).unwrap();
+        let span = median_span(&geometry.content_spans).unwrap();
+        assert!((span.0 - 0.084).abs() < 0.01, "{span:?}");
+        assert!((span.1 - 0.800).abs() < 0.01, "{span:?}");
+    }
 
     #[test]
     fn missing_mutool_reports_the_required_pdf_tool() {

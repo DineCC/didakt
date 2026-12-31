@@ -36,6 +36,7 @@ mod queue_worker;
 mod reader;
 mod reader_citations;
 mod reading_progress;
+mod reading_state;
 pub mod research;
 mod settings;
 mod shortcut_help;
@@ -128,6 +129,7 @@ pub struct Workspace {
     reader: Option<reader::Reader>,
     terminal_focused: bool,
     page_visit: Option<reading_progress::PageVisit>,
+    reading_state_saved: Option<(PaperId, reading_state::ReadingState, Instant)>,
     pdf_loads: Option<PdfLoads>,
     graphics_warning_shown: Cell<bool>,
     pdf_loading: pdf_loading::PdfLoading,
@@ -201,6 +203,7 @@ impl Default for Workspace {
             reader: None,
             terminal_focused: true,
             page_visit: None,
+            reading_state_saved: None,
             pdf_loads: None,
             graphics_warning_shown: Cell::default(),
             pdf_loading: pdf_loading::PdfLoading::default(),
@@ -419,9 +422,7 @@ impl Workspace {
 
         // A resize can change a displayed row without moving the reader's requested anchor.
         let requested = reader.position;
-        if requested == reader.last_presented_request {
-            return;
-        }
+        let position_changed = requested != reader.last_presented_request;
 
         // During a cold turn the graphics can still show the last requested page.
         let Some(displayed) = self
@@ -431,14 +432,66 @@ impl Workspace {
         else {
             return;
         };
-        reader.last_presented_request = requested;
-
-        if reader.paper.id.is_local() {
-            if let Some(store) = self.local_pdfs.store() {
-                store.update_position(&reader.paper.id, displayed);
+        if position_changed {
+            reader.last_presented_request = requested;
+            if reader.paper.id.is_local() {
+                if let Some(store) = self.local_pdfs.store() {
+                    store.update_position(&reader.paper.id, displayed);
+                }
+            } else {
+                self.dashboard.update_position(&reader.paper.id, displayed);
             }
-        } else {
-            self.dashboard.update_position(&reader.paper.id, displayed);
+        }
+        self.save_reading_state(displayed, false);
+    }
+
+    /// Persist zoom and position for the open paper, throttled so scrolling
+    /// does not write every frame. `force` flushes the final state.
+    fn save_reading_state(&mut self, position: ReadingPosition, force: bool) {
+        let Some(reader) = &self.reader else {
+            return;
+        };
+        if !reader.tracks_reading_position() {
+            return;
+        }
+        let Some((zoom, left_fraction)) = self.graphics.get_mut().zoom_state() else {
+            return;
+        };
+        let state = reading_state::ReadingState {
+            zoom,
+            left_fraction,
+            position,
+        };
+        let now = Instant::now();
+        let unchanged = self
+            .reading_state_saved
+            .as_ref()
+            .is_some_and(|(id, saved, _)| *id == reader.paper.id && *saved == state);
+        let throttled = self
+            .reading_state_saved
+            .as_ref()
+            .is_some_and(|(_, _, at)| now.duration_since(*at) < std::time::Duration::from_secs(2));
+        if unchanged || (throttled && !force) {
+            return;
+        }
+        if let Some(directory) = self.library_directory.as_deref()
+            && reading_state::save(directory, &reader.paper.id, &state).is_ok()
+        {
+            self.reading_state_saved = Some((reader.paper.id.clone(), state, now));
+        }
+    }
+
+    fn flush_reading_state(&mut self) {
+        let Some(reader) = &self.reader else {
+            return;
+        };
+        let requested = reader.position;
+        if let Some(displayed) = self
+            .graphics
+            .get_mut()
+            .displayed_resume_position_for(requested)
+        {
+            self.save_reading_state(displayed, true);
         }
     }
 
@@ -549,6 +602,7 @@ impl Workspace {
 
     /// Persist edits before leaving the terminal.
     pub fn finish_notes(&mut self) -> io::Result<()> {
+        self.flush_reading_state();
         let detached = self.all_notes.editor.finish();
         self.notes
             .finish()
@@ -950,8 +1004,20 @@ impl Workspace {
 
         if let Some(outcome) = outcome {
             let restoring = reader.restoring;
+            // Saved zoom and position win over the PdfFit setting; the
+            // dashboard position remains the fallback for older records.
+            let saved_state = if restoring || reader.activity_visit.is_some() {
+                None
+            } else {
+                reading_state::load(self.library_directory.as_deref(), &reader.paper.id)
+            };
             let resume = if restoring || reader.activity_visit.is_some() {
                 reader.position
+            } else if let Some(state) = saved_state {
+                self.graphics
+                    .get_mut()
+                    .restore_zoom(state.zoom, state.left_fraction);
+                state.position
             } else if reader.paper.id.is_local() {
                 self.local_pdfs
                     .store()

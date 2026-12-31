@@ -11,6 +11,7 @@ fn document(pages: usize) -> PdfDocument {
     let geometry = crate::pdf::PageGeometry {
         dimensions: vec![size; pages],
         links: Vec::new(),
+        content_spans: Vec::new(),
     };
     PdfDocument::new(path, geometry, revision).unwrap()
 }
