@@ -219,7 +219,15 @@ impl Workspace {
         {
             self.validate_page(Some(document.page_count()));
         } else if let Some(loads) = &mut self.pdf_loads {
-            loads.request(&paper.clone().with_exact_pdf_url(), LoadMode::Open);
+            let local_path = self
+                .local_pdfs
+                .store()
+                .and_then(|store| store.pdf_path(&paper.id));
+            loads.request_local(
+                &paper.clone().with_exact_pdf_url(),
+                LoadMode::Open,
+                local_path,
+            );
         } else {
             self.validate_page(None);
         }

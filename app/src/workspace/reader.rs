@@ -509,7 +509,12 @@ impl Reader {
             None if self.document().is_some() => (save, theme::text()),
             None => (save, theme::muted()),
         };
-        let bookmark = theme::keycap_action("s", label, style);
+        // Local PDFs live in their own section; there is nothing to save.
+        let bookmark = if self.paper.id.is_local() {
+            Line::default()
+        } else {
+            theme::keycap_action("s", label, style)
+        };
         let width = bookmark.width() as u16;
 
         // The action includes one trailing space. Keep the title clear of the keycap too.
@@ -518,8 +523,11 @@ impl Reader {
         let action_width = (width + right_padding).min(available_width);
 
         // Reserve room for the widest bookmark state so a write cannot reflow the title.
-        let removing_width =
-            theme::keycap_action("s", REMOVING_STATUS, theme::muted()).width() as u16;
+        let removing_width = if self.paper.id.is_local() {
+            0
+        } else {
+            theme::keycap_action("s", REMOVING_STATUS, theme::muted()).width() as u16
+        };
         let gutter = (removing_width + right_padding + theme::PANEL_PADDING).min(available_width);
 
         let body_rows = if presentation.stacked_above_chat {
@@ -595,7 +603,10 @@ impl Reader {
         if !heading.is_empty() && width <= action_width {
             let rect = Rect::new(heading.right() - action_width, heading.y, width, 1);
             frame.render_widget(bookmark, rect);
-            if self.document().is_some() && matches!(save_status, None | Some(SAVED_STATUS)) {
+            if self.document().is_some()
+                && !self.paper.id.is_local()
+                && matches!(save_status, None | Some(SAVED_STATUS))
+            {
                 self.toolbar_keys
                     .borrow_mut()
                     .push((rect, KeyCode::Char('s')));

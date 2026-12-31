@@ -6,6 +6,8 @@ use std::sync::{
 };
 use std::thread;
 
+use std::path::PathBuf;
+
 use crate::paper::{Paper, PaperId};
 use crate::pdf::{PdfCache, PdfDocument};
 
@@ -41,6 +43,8 @@ pub(super) enum LoadMode {
 struct LoadRequest {
     id: PaperId,
     url: String,
+    /// Library copy of a local PDF; read directly instead of the cache.
+    local_path: Option<PathBuf>,
     mode: LoadMode,
     cache_checked: bool,
     prior_error: Option<io::ErrorKind>,
@@ -73,10 +77,16 @@ impl PdfLoads {
         &self.cache
     }
 
-    pub(super) fn request(&mut self, paper: &Paper, mode: LoadMode) {
+    pub(super) fn request_local(
+        &mut self,
+        paper: &Paper,
+        mode: LoadMode,
+        local_path: Option<PathBuf>,
+    ) {
         self.queued = Some(LoadRequest {
             id: paper.id.clone(),
             url: paper.pdf_url.clone(),
+            local_path,
             mode,
             cache_checked: false,
             prior_error: None,
@@ -197,17 +207,27 @@ impl PdfLoads {
             .name("paper-pdf".into())
             .spawn(move || {
                 let repair = matches!(request.mode, LoadMode::Retry);
-                let outcome = match (scope, request.prior_error) {
-                    (_, Some(error)) => match cache.open_cached(&request.id, repair) {
-                        Ok(None) => Err(error.into()),
-                        result => result,
-                    },
-                    (LoadScope::CacheOnly, None) => cache.open_cached(&request.id, repair),
-                    (LoadScope::DownloadAllowed, None) => {
-                        let download_started = || worker_downloading.store(true, Ordering::Relaxed);
-                        cache
-                            .open_for_reader(&request.id, &request.url, repair, download_started)
-                            .map(Some)
+                let outcome = if let Some(path) = &request.local_path {
+                    crate::pdf::open_local_pdf(path, &request.id).map(Some)
+                } else {
+                    match (scope, request.prior_error) {
+                        (_, Some(error)) => match cache.open_cached(&request.id, repair) {
+                            Ok(None) => Err(error.into()),
+                            result => result,
+                        },
+                        (LoadScope::CacheOnly, None) => cache.open_cached(&request.id, repair),
+                        (LoadScope::DownloadAllowed, None) => {
+                            let download_started =
+                                || worker_downloading.store(true, Ordering::Relaxed);
+                            cache
+                                .open_for_reader(
+                                    &request.id,
+                                    &request.url,
+                                    repair,
+                                    download_started,
+                                )
+                                .map(Some)
+                        }
                     }
                 };
 

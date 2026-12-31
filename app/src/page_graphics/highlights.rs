@@ -10,6 +10,9 @@ const CYAN: Rgb<u8> = Rgb([89, 225, 244]);
 const OUTLINE: Rgb<u8> = Rgb([0, 117, 151]);
 
 pub(super) struct Marks {
+    /// The source page was recolored for dark mode, so tints blend toward
+    /// the highlight color instead of multiplying a bright page.
+    pub dark: bool,
     pub link: Option<Region>,
     pub outline: Vec<Region>,
     pub saved: Vec<(Region, super::Ink)>,
@@ -36,19 +39,26 @@ impl Marks {
         // Each layer samples clean pixels so overlapping highlights keep the
         // newest color and temporary selections never darken saved passages.
         for (line, color) in &self.saved {
-            mark(&mut image, source, *line, Rgb(color.rgb()), false);
+            mark(
+                &mut image,
+                source,
+                *line,
+                Rgb(color.rgb()),
+                false,
+                self.dark,
+            );
         }
 
         if let Some(matches) = &self.matches {
-            mark_matches(&mut image, source, matches, current);
+            mark_matches(&mut image, source, matches, current, self.dark);
         }
 
         if let Some(link) = self.link {
-            mark(&mut image, source, link, CYAN, true);
+            mark(&mut image, source, link, CYAN, true, self.dark);
         }
 
         for line in &self.selection {
-            mark(&mut image, source, *line, SELECTION, false);
+            mark(&mut image, source, *line, SELECTION, false, self.dark);
         }
 
         for line in &self.outline {
@@ -72,23 +82,31 @@ fn mark_matches(
     source: &DynamicImage,
     matches: &PageMatches,
     current: Option<usize>,
+    dark: bool,
 ) {
     for (index, hit) in matches.hits.iter().enumerate() {
         if Some(index) != current {
             for line in &hit.lines {
-                mark(image, source, *line, AMBER, false);
+                mark(image, source, *line, AMBER, false, dark);
             }
         }
     }
 
     if let Some(hit) = current.and_then(|index| matches.hits.get(index)) {
         for line in &hit.lines {
-            mark(image, source, *line, CYAN, true);
+            mark(image, source, *line, CYAN, true, dark);
         }
     }
 }
 
-fn mark(image: &mut RgbImage, source: &DynamicImage, region: Region, tint: Rgb<u8>, current: bool) {
+fn mark(
+    image: &mut RgbImage,
+    source: &DynamicImage,
+    region: Region,
+    tint: Rgb<u8>,
+    current: bool,
+    dark: bool,
+) {
     let (left, top, right, bottom) = bounds(image, region);
 
     for y in top..bottom {
@@ -97,12 +115,26 @@ fn mark(image: &mut RgbImage, source: &DynamicImage, region: Region, tint: Rgb<u
             let border = x == left || y == top || x + 1 == right || y + 1 == bottom;
             if current && border {
                 *pixel = OUTLINE;
+            } else if dark {
+                *pixel = blended(source.get_pixel(x, y).to_rgb(), tint);
             } else {
                 // Multiply by the highlight color to preserve the printed ink.
                 *pixel = tinted(source.get_pixel(x, y).to_rgb(), tint);
             }
         }
     }
+}
+
+/// Blend toward the highlight color. Multiplying would leave a dark page
+/// almost unchanged, so dark mode mixes the tint in while keeping the
+/// recolored ink brighter than the recolored paper around it.
+fn blended(pixel: Rgb<u8>, tint: Rgb<u8>) -> Rgb<u8> {
+    const TINT_WEIGHT: f32 = 0.45;
+    Rgb(std::array::from_fn(|channel| {
+        let base = f32::from(pixel.0[channel]);
+        let tint = f32::from(tint.0[channel]);
+        (base + (tint - base) * TINT_WEIGHT).round() as u8
+    }))
 }
 
 pub(super) fn tinted(mut pixel: Rgb<u8>, tint: Rgb<u8>) -> Rgb<u8> {
@@ -149,6 +181,7 @@ mod tests {
             ..first
         };
         let mut marks = Marks {
+            dark: false,
             link: None,
             outline: Vec::new(),
             saved: vec![(first, Ink::Pink), (second, Ink::Green)],
@@ -164,6 +197,42 @@ mod tests {
         assert_eq!(saved.get_pixel(20, 30).to_rgb(), Rgb(Ink::Pink.rgb()));
         assert_eq!(saved.get_pixel(50, 30).to_rgb(), Rgb(Ink::Green.rgb()));
         assert_eq!(source.get_pixel(50, 30).to_rgb(), Rgb([255; 3]));
+    }
+
+    #[test]
+    fn dark_mode_highlights_blend_so_ink_stays_brighter_than_paper() {
+        use crate::page_graphics::Ink;
+
+        // A recolored page: dark paper, light ink.
+        let mut page = RgbImage::from_pixel(100, 100, Rgb([0, 0, 0]));
+        page.put_pixel(25, 25, Rgb([228, 229, 237]));
+        let source = Arc::new(DynamicImage::ImageRgb8(page));
+        let region = Region {
+            left: 0.1,
+            top: 0.2,
+            right: 0.6,
+            bottom: 0.4,
+        };
+        let marks = Marks {
+            dark: true,
+            link: None,
+            outline: Vec::new(),
+            saved: vec![(region, Ink::Pink)],
+            matches: None,
+            selection: Vec::new(),
+        };
+
+        let painted = marks.paint(&source, None).to_rgb8();
+        let paper = painted[(20, 30)];
+        let ink = painted[(25, 25)];
+        // The highlight is visible on the dark paper (not multiplied away)
+        // and the ink inside it stays brighter than the paper around it.
+        assert_ne!(paper, Rgb([0, 0, 0]));
+        assert!(
+            u32::from(ink.0[0]) + u32::from(ink.0[1]) + u32::from(ink.0[2])
+                > u32::from(paper.0[0]) + u32::from(paper.0[1]) + u32::from(paper.0[2]),
+            "ink {ink:?} should stay brighter than paper {paper:?}"
+        );
     }
 
     #[test]
@@ -188,7 +257,7 @@ mod tests {
         }
 
         let mut marked = source.to_rgb8();
-        mark_matches(&mut marked, &source, &matches, Some(0));
+        mark_matches(&mut marked, &source, &matches, Some(0), false);
         assert_eq!(marked[(25, 25)], ink);
         assert_eq!(marked[(26, 25)], CYAN);
         assert_eq!(marked[(19, 25)], OUTLINE);

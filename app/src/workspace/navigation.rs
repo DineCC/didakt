@@ -11,6 +11,7 @@ use super::{
 };
 
 pub(super) enum ReaderOrigin {
+    LocalPdfs,
     Activity,
     AllNotes,
     Saved(library::Origin),
@@ -101,6 +102,7 @@ impl ReaderOrigin {
     // instead hand their suspended state back to the caller on the first return.
     fn list_return(&self) -> Option<Self> {
         match self {
+            Self::LocalPdfs => Some(Self::LocalPdfs),
             Self::Activity => Some(Self::Activity),
             Self::AllNotes => Some(Self::AllNotes),
             Self::Saved(origin) => Some(Self::Saved(origin.clone())),
@@ -340,6 +342,9 @@ impl Workspace {
             Destination::Saved => {
                 self.show_saved_papers();
             }
+            Destination::LocalPdfs => {
+                self.show_local_pdfs();
+            }
             Destination::Browse | Destination::Followed(_) => {
                 self.show_browse(destination, BrowseEntry::Destination);
             }
@@ -367,6 +372,30 @@ impl Workspace {
         self.dashboard.refresh();
         self.refresh_projects();
         true
+    }
+
+    pub(super) fn show_local_pdfs(&mut self) -> bool {
+        if !self.prepare_paper_change() {
+            return false;
+        }
+        self.dashboard.queue.depart();
+        self.browse = None;
+        self.discovery.close_details();
+        self.reader_origin = None;
+        self.reset_reader();
+        self.destination = Destination::LocalPdfs;
+        self.focus_pane(Focus::Content);
+        self.local_pdfs.refresh();
+        true
+    }
+
+    pub(super) fn open_local_pdf(&mut self, paper: Paper) {
+        if !self.prepare_paper_change() {
+            return;
+        }
+        self.dismiss_browse();
+        self.destination = Destination::LocalPdfs;
+        self.start_reader(paper, ReaderOrigin::LocalPdfs);
     }
 
     pub(super) fn open_discovery_result(&mut self, paper: Paper) {
@@ -621,6 +650,11 @@ impl Workspace {
                 self.dashboard.restore(origin);
                 self.restore_panes(PaneOrigin::saved_list());
                 self.dashboard.refresh();
+            }
+            Some(ReaderOrigin::LocalPdfs) => {
+                self.destination = Destination::LocalPdfs;
+                self.local_pdfs.refresh();
+                self.focus_pane(Focus::Content);
             }
             Some(ReaderOrigin::Activity) => {
                 self.destination = Destination::Activity;

@@ -282,7 +282,7 @@ fn assistant_shortcuts_use_the_loaded_pdf_and_all_five_skills() {
 fn advance_default(workspace: &mut Workspace) {
     prefix(workspace, 's');
     press(workspace, KeyCode::Enter);
-    for _ in 0..3 {
+    for _ in 0..4 {
         press(workspace, KeyCode::Down);
     }
     press(workspace, KeyCode::Right);

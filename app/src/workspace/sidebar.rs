@@ -40,8 +40,9 @@ const BRAND_GAP: u16 = 1;
 const LOGO_ROWS: u16 = 2;
 const TITLE_ROWS: u16 = 1;
 const STANDARD_ENTRY_ROWS: u16 = 2;
-const ROOTS: [Entry; 5] = [
+const ROOTS: [Entry; 6] = [
     Entry::Leaf(Destination::Saved),
+    Entry::Leaf(Destination::LocalPdfs),
     Entry::Leaf(Destination::ReadingQueue),
     Entry::Leaf(Destination::AllNotes),
     Entry::Leaf(Destination::Browse),
@@ -52,6 +53,7 @@ const ROOTS: [Entry; 5] = [
 pub(super) enum Destination {
     #[default]
     Saved,
+    LocalPdfs,
     AllNotes,
     Activity,
     ReadingQueue,
@@ -145,6 +147,7 @@ struct ProjectEntry {
 #[derive(Default)]
 pub(super) struct Counts {
     pub saved: usize,
+    pub local_pdfs: usize,
     pub up_next: usize,
     pub inbox: super::inbox::badge::Count,
     pub loading: Option<&'static str>,
@@ -167,6 +170,7 @@ impl Default for Entry {
 struct SidebarIcons {
     activity: &'static str,
     saved: &'static str,
+    local_pdfs: &'static str,
     queue: &'static str,
     notes: &'static str,
     browse: &'static str,
@@ -180,6 +184,7 @@ impl SidebarIcons {
     const GHOSTTY: Self = Self {
         activity: "",
         saved: "",
+        local_pdfs: "",
         notes: "",
         queue: "",
         browse: "",
@@ -191,6 +196,7 @@ impl SidebarIcons {
     const PORTABLE: Self = Self {
         activity: "◷",
         saved: "⚑",
+        local_pdfs: "▦",
         notes: "▤",
         queue: "≡",
         browse: "+",
@@ -210,6 +216,7 @@ impl SidebarIcons {
     fn destination(&self, destination: Destination) -> &'static str {
         match destination {
             Destination::Saved => self.saved,
+            Destination::LocalPdfs => self.local_pdfs,
             Destination::AllNotes => self.notes,
             Destination::Activity => self.activity,
             Destination::ReadingQueue => self.queue,
@@ -744,6 +751,21 @@ impl Entry {
                 Some(&paper_count(counts.saved)),
                 secondary,
             ),
+            Self::Leaf(Destination::LocalPdfs) => destination_lines(
+                width,
+                sidebar.icons.destination(Destination::LocalPdfs),
+                super::local_pdfs::TITLE,
+                Some(&format!(
+                    "{} {}",
+                    counts.local_pdfs,
+                    if counts.local_pdfs == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    }
+                )),
+                secondary,
+            ),
             Self::Leaf(Destination::ReadingQueue) => destination_lines(
                 width,
                 sidebar.icons.destination(Destination::ReadingQueue),
@@ -1220,7 +1242,7 @@ mod tests {
 
         let mut previous_columns = None;
         for width in [38, 24, 17] {
-            let buffer = draw(&sidebar, width, 34, FAVORITES);
+            let buffer = draw(&sidebar, width, 36, FAVORITES);
             let following = bounds(&sidebar, Entry::Following);
             let subject = bounds(&sidebar, Entry::Leaf(Destination::Followed(FAVORITES[0])));
             let project = bounds(&sidebar, Entry::Project(id));
@@ -1731,7 +1753,7 @@ mod tests {
             following_open: true,
             ..Sidebar::default()
         };
-        let buffer = draw(&sidebar, 11, 17, FAVORITES);
+        let buffer = draw(&sidebar, 11, 19, FAVORITES);
         let first = bounds(&sidebar, Entry::Leaf(Destination::Followed(FAVORITES[0])));
         let last = bounds(&sidebar, Entry::Leaf(Destination::Followed(FAVORITES[1])));
         let rail = first.x + ROOT_TITLE_COLUMN as u16;
@@ -1740,7 +1762,7 @@ mod tests {
         assert_eq!(buffer[(rail, last.y)].symbol(), "└");
         assert_eq!(buffer[(rail, last.y + 1)].symbol(), " ");
 
-        let buffer = draw(&sidebar, 16, 20, FAVORITES);
+        let buffer = draw(&sidebar, 16, 22, FAVORITES);
         let first = bounds(&sidebar, Entry::Leaf(Destination::Followed(FAVORITES[0])));
         let second_line: String = (first.x..first.right())
             .map(|x| buffer[(x, first.y + 1)].symbol())
@@ -1776,7 +1798,7 @@ mod tests {
         sidebar.update_projects(&projects);
         sidebar.selected = Entry::Project(id);
 
-        let buffer = draw_active_project(&sidebar, id, 8, 15);
+        let buffer = draw_active_project(&sidebar, id, 8, 17);
         let project = bounds(&sidebar, Entry::Project(id));
 
         let marker = project.x + ROOT_TITLE_COLUMN as u16 - 1;

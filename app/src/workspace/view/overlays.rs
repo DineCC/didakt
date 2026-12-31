@@ -8,6 +8,7 @@ use crate::workspace::{
 enum Overlay<'a> {
     Source(&'a crate::workspace::source_picker::Dialog),
     Zotero(&'a crate::workspace::zotero::Dialog),
+    LocalImport(&'a crate::workspace::local_pdfs::Dialog),
     Export(&'a crate::workspace::projects::ExportDialog),
     Provider,
     Inbox,
@@ -50,6 +51,7 @@ impl Workspace {
             self.cite.as_ref().map(Overlay::Cite),
             self.source_dialog.as_deref().map(Overlay::Source),
             self.zotero.as_deref().map(Overlay::Zotero),
+            self.local_import.as_deref().map(Overlay::LocalImport),
             self.export_dialog.as_deref().map(Overlay::Export),
         ]
         .into_iter()
@@ -68,6 +70,7 @@ pub(super) fn draw(frame: &mut Frame, workspace: &Workspace, layout: &super::Wor
 
         match overlay {
             Overlay::Zotero(dialog) => dialog.draw(frame),
+            Overlay::LocalImport(dialog) => dialog.draw(frame),
             Overlay::Export(dialog) => dialog.draw(frame),
             Overlay::Source(dialog) => workspace.draw_source_dialog(frame, dialog),
             Overlay::Provider => {

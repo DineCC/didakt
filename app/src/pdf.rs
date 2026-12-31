@@ -518,6 +518,57 @@ pub(crate) fn validate_cached_pdf(path: &Path) -> io::Result<()> {
     read_page_dimensions(path).map(|_| ())
 }
 
+/// Open a PDF that lives outside the cache (a local import kept in the
+/// library). The digest in the edition id is verified like any other copy.
+pub(crate) fn open_local_pdf(path: &Path, id: &PaperId) -> io::Result<PdfDocument> {
+    read_cached_pdf(path.to_owned(), id)?.into_result()
+}
+
+pub(crate) fn local_pdf_digest(path: &Path) -> io::Result<String> {
+    pdf_digest(path)
+}
+
+/// Embedded metadata of a candidate local PDF, read with MuPDF.
+#[derive(Debug, Deserialize)]
+pub(crate) struct LocalPdfMetadata {
+    #[serde(rename = "needsPassword")]
+    pub(crate) needs_password: bool,
+    pub(crate) pages: usize,
+    pub(crate) title: String,
+    pub(crate) author: String,
+}
+
+pub(crate) fn inspect_local_pdf(path: &Path) -> io::Result<LocalPdfMetadata> {
+    // Reject directories, pipes and non-PDF bytes before invoking MuPDF.
+    open_pdf_file(path)?;
+    let mut script = NamedTempFile::new()?;
+    script.write_all(include_bytes!("pdf/local_metadata.js"))?;
+    let output = Command::new("mutool")
+        .arg("run")
+        .arg(script.path())
+        .arg(path::absolute(path)?)
+        .output()
+        .map_err(mutool_error)?;
+    if !output.status.success() {
+        return Err(page_bounds_error(&String::from_utf8_lossy(&output.stderr)));
+    }
+    let metadata: LocalPdfMetadata = serde_json::from_slice(&output.stdout)
+        .map_err(|error| io::Error::other(format!("Unexpected MuPDF metadata: {error}")))?;
+    if metadata.needs_password {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "This PDF is password-protected",
+        ));
+    }
+    if metadata.pages == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PDF contains no pages",
+        ));
+    }
+    Ok(metadata)
+}
+
 fn page_bounds_script() -> io::Result<NamedTempFile> {
     // mutool run needs a seekable script. Keep the script embedded in the binary
     // and pass the PDF path separately, including for extensionless staged files.

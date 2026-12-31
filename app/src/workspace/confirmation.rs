@@ -28,6 +28,7 @@ const CANCEL_LABEL: &str = "Cancel";
 
 pub(super) enum ConfirmedAction {
     Quit,
+    RemoveLocalPdf(PaperId),
     ClearHighlights(PaperId, usize),
     RemoveHighlight(PaperId, HighlightId),
     Remove(PaperId, RemovalConsent),
@@ -206,6 +207,18 @@ impl Confirmation {
         }
     }
 
+    pub(super) fn remove_local_pdf(record: &crate::local_pdfs::LocalPdf) -> Self {
+        Self {
+            message: format!(
+                "{}\n\nThe copy kept in the library will be deleted. The original file is not touched.",
+                crate::math::render_prose(&record.paper.title)
+            ),
+            action: ConfirmedAction::RemoveLocalPdf(record.paper.id.clone()),
+            submit_focused: Cell::default(),
+            scroll: 0,
+        }
+    }
+
     pub(super) fn into_action(self) -> ConfirmedAction {
         self.action
     }
@@ -216,6 +229,7 @@ impl Confirmation {
             ConfirmedAction::ClearHighlights(..) => (" Clear highlights? ", "Clear all"),
             ConfirmedAction::Quit => (" Quit Didakt? ", "Quit & discard"),
             ConfirmedAction::Remove(..) => (" Remove from Library? ", "Remove"),
+            ConfirmedAction::RemoveLocalPdf(..) => (" Remove local PDF? ", "Remove"),
         }
     }
 

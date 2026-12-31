@@ -43,6 +43,11 @@ pub enum PaperId {
         openalex_id: String,
         pdf_digest: String,
     },
+    // A PDF copied into the library from a local file. The digest is the
+    // blake3 of the file contents and the only identity it has.
+    Local {
+        local_digest: String,
+    },
 }
 
 pub(crate) fn valid_doaj_id(id: &str) -> bool {
@@ -95,8 +100,20 @@ impl PaperId {
         )
     }
 
+    pub(crate) fn local(digest: &str) -> Option<Self> {
+        let hash = blake3::Hash::from_hex(digest).ok()?;
+        (hash.to_hex().as_str() == digest).then(|| Self::Local {
+            local_digest: digest.to_owned(),
+        })
+    }
+
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+
     pub(crate) fn pdf_digest(&self) -> Option<&str> {
         match self {
+            Self::Local { local_digest } => Some(local_digest),
             Self::Zotero { pdf_digest, .. } => pdf_digest.as_deref(),
             Self::OpenAlex { pdf_digest, .. }
             | Self::EuropePmc { pdf_digest, .. }
@@ -183,7 +200,7 @@ impl PaperId {
 
     pub(crate) fn provider(&self) -> Option<Provider> {
         Some(match self {
-            Self::Zotero { .. } => return None,
+            Self::Zotero { .. } | Self::Local { .. } => return None,
             Self::Arxiv { .. } | Self::ArxivRecord { .. } => Provider::Arxiv,
             Self::OpenAlex { .. } => Provider::OpenAlex,
             Self::Doaj { .. } => Provider::Doaj,
@@ -227,6 +244,7 @@ impl PaperId {
             Self::Repository { repository_id, .. } => repository_id,
             Self::Doaj { doaj_id, .. } => doaj_id,
             Self::OpenAlex { openalex_id, .. } => openalex_id,
+            Self::Local { local_digest } => local_digest,
         }
     }
 
@@ -238,7 +256,8 @@ impl PaperId {
             | Self::OpenAlex { .. }
             | Self::EuropePmc { .. }
             | Self::Doaj { .. }
-            | Self::Repository { .. } => None,
+            | Self::Repository { .. }
+            | Self::Local { .. } => None,
         }
     }
 
@@ -253,7 +272,7 @@ impl PaperId {
     // Local fingerprints identify saved files, not bibliographic sources.
     pub(crate) fn public_id(&self) -> Option<String> {
         match self {
-            Self::Zotero { .. } => None,
+            Self::Zotero { .. } | Self::Local { .. } => None,
             _ => Some(self.to_string()),
         }
     }
@@ -268,6 +287,7 @@ impl PaperId {
                 zotero_id,
                 pdf_digest: None,
             } => format!("Record {zotero_id:.8}"),
+            Self::Local { local_digest } => format!("Local PDF {local_digest:.8}"),
             _ => self.to_string(),
         }
     }
@@ -286,6 +306,9 @@ impl PaperId {
             }
 
             return format!("{name} {native}");
+        }
+        if self.is_local() {
+            return "Local PDF".to_owned();
         }
         match self.provider() {
             Some(provider) => format!("{} {self}", provider.name()),
@@ -331,7 +354,7 @@ impl PaperId {
         }
 
         match self {
-            Self::Zotero { .. } => String::new(),
+            Self::Zotero { .. } | Self::Local { .. } => String::new(),
             Self::Arxiv { .. } | Self::ArxivRecord { .. } => {
                 format!("https://arxiv.org/abs/{self}")
             }
@@ -362,7 +385,8 @@ impl PaperId {
             | Self::OpenAlex { .. }
             | Self::Repository { .. }
             | Self::Doaj { .. }
-            | Self::EuropePmc { .. } => String::new(),
+            | Self::EuropePmc { .. }
+            | Self::Local { .. } => String::new(),
         }
     }
 
@@ -445,6 +469,7 @@ impl fmt::Display for PaperId {
             } => {
                 write!(formatter, "{openalex_id}@{pdf_digest:.8}")
             }
+            Self::Local { local_digest } => write!(formatter, "local@{local_digest:.8}"),
         }
     }
 }

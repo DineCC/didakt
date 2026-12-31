@@ -51,12 +51,13 @@ impl Workspace {
         let id = source.paper_id();
         if self.citation.as_ref().is_none_or(|pdf| &pdf.id != id) {
             let paper = self.paper_for_source(source).with_exact_pdf_url();
+            let local_path = self.local_pdf_path(&paper.id);
             let Some(loads) = &mut self.pdf_loads else {
                 return false;
             };
 
             self.graphics.get_mut().clear();
-            loads.request(&paper, LoadMode::Open);
+            loads.request_local(&paper, LoadMode::Open, local_path);
             self.citation = Some(CitationPdf {
                 id: id.clone(),
                 result: None,
@@ -302,8 +303,9 @@ impl Workspace {
 
     pub(super) fn paper_for_source(&self, source: &SourceLink) -> Paper {
         let id = source.paper_id();
-        self.notebook_paper(id)
-            .cloned()
+        self.local_pdfs
+            .paper(id)
+            .or_else(|| self.notebook_paper(id).cloned())
             .unwrap_or_else(|| source_snapshot(id))
     }
 

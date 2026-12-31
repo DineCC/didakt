@@ -13,6 +13,7 @@ mod keybindings;
 mod library;
 mod library_worker;
 mod list;
+mod local_pdfs;
 mod navigation;
 mod notebook;
 mod notebook_capture;
@@ -95,6 +96,7 @@ pub struct Workspace {
     cite_write_pending: bool,
     source_dialog: Option<Box<source_picker::Dialog>>,
     zotero: Option<Box<zotero::Dialog>>,
+    local_import: Option<Box<local_pdfs::Dialog>>,
     export_dialog: Option<Box<projects::ExportDialog>>,
     paper_information: Option<paper_information::Dialog>,
     provider_picker: Option<provider_picker::Picker>,
@@ -115,6 +117,7 @@ pub struct Workspace {
     focus: Cell<Focus>,
     last_work_pane: Focus,
     dashboard: library::Dashboard,
+    local_pdfs: local_pdfs::Section,
     project_ui: projects::ProjectUi,
     project_papers: projects::ProjectPapers,
     discovery: discovery::Discovery,
@@ -166,6 +169,7 @@ impl Default for Workspace {
             cite_write_pending: false,
             source_dialog: None,
             zotero: None,
+            local_import: None,
             export_dialog: None,
             paper_information: None,
             provider_picker: None,
@@ -186,6 +190,7 @@ impl Default for Workspace {
             focus: Cell::default(),
             last_work_pane: Focus::Content,
             dashboard: library::Dashboard::default(),
+            local_pdfs: local_pdfs::Section::default(),
             project_ui: projects::ProjectUi::default(),
             project_papers: projects::ProjectPapers::default(),
             discovery: discovery::Discovery::default(),
@@ -262,6 +267,8 @@ impl Workspace {
         notebook.activity = activity.recorder.clone();
         discovery.record_activity(activity.recorder.clone());
 
+        let local_pdfs =
+            local_pdfs::Section::new(Some(crate::local_pdfs::LocalPdfStore::new(&library_dir)));
         let dashboard =
             library::Dashboard::new(library_dir.clone(), sizes_path, pane_sizes, cache.clone())?;
         dashboard.send(library_worker::Request::RecordActivity(
@@ -279,6 +286,7 @@ impl Workspace {
             notebook,
             inbox,
             dashboard,
+            local_pdfs,
             pane_sizes,
             editor_settings,
             editor_settings_path: Some(settings_path),
@@ -425,7 +433,13 @@ impl Workspace {
         };
         reader.last_presented_request = requested;
 
-        self.dashboard.update_position(&reader.paper.id, displayed);
+        if reader.paper.id.is_local() {
+            if let Some(store) = self.local_pdfs.store() {
+                store.update_position(&reader.paper.id, displayed);
+            }
+        } else {
+            self.dashboard.update_position(&reader.paper.id, displayed);
+        }
     }
 
     pub fn stop_pdf_graphics(&mut self, writer: &mut impl Write) -> io::Result<()> {
@@ -474,6 +488,11 @@ impl Workspace {
         self.start_reader(paper, ReaderOrigin::Saved(self.dashboard.origin()));
     }
 
+    /// Library copy path for a local PDF; `None` for ordinary papers.
+    pub(super) fn local_pdf_path(&self, id: &PaperId) -> Option<PathBuf> {
+        self.local_pdfs.store().and_then(|store| store.pdf_path(id))
+    }
+
     fn start_reader(&mut self, paper: Paper, origin: ReaderOrigin) {
         self.start_reader_instance(reader::Reader::new(paper), origin);
     }
@@ -496,13 +515,14 @@ impl Workspace {
         self.assistant.clear_pdf_notice(&reader.paper.id);
         self.graphics.get_mut().clear();
 
+        let local_path = self.local_pdf_path(&reader.paper.id);
         if let Some(loads) = &mut self.pdf_loads {
             let mode = if reader.activity_visit.is_some() {
                 LoadMode::Restore
             } else {
                 LoadMode::Open
             };
-            loads.request(&reader.paper, mode);
+            loads.request_local(&reader.paper, mode, local_path);
         } else {
             let error = io::Error::other("PDF cache is unavailable.");
             reader.finish_open(Err(error), ReadingPosition::default());
@@ -654,6 +674,7 @@ impl Workspace {
         let browse_started = !self.session_pending()
             && self.dashboard.take_initial_empty()
             && self.zotero.is_none()
+            && self.local_import.is_none()
             && self.reader.is_none()
             && self.browse.is_none()
             && self.destination == Destination::Saved;
@@ -931,6 +952,11 @@ impl Workspace {
             let restoring = reader.restoring;
             let resume = if restoring || reader.activity_visit.is_some() {
                 reader.position
+            } else if reader.paper.id.is_local() {
+                self.local_pdfs
+                    .store()
+                    .and_then(|store| store.position(&reader.paper.id))
+                    .unwrap_or_default()
             } else {
                 self.dashboard.position(&reader.paper.id)
             };
@@ -1037,6 +1063,13 @@ impl Workspace {
             .as_ref()
             .map_or(self.editor_settings.theme, SettingsDialog::preview_theme);
         self.graphics.borrow_mut().set_theme(theme);
+        let dark_mode = self
+            .settings
+            .as_ref()
+            .map_or(self.editor_settings.pdf_dark_mode, |dialog| {
+                dialog.preview_pdf_dark_mode()
+            });
+        self.graphics.borrow_mut().set_dark_mode(dark_mode);
         self.sidebar.brand.begin_frame(theme, self.overlay_open());
         self.about_logo.begin_frame(theme, false);
         self.assistant.crow.begin_frame(theme, self.overlay_open());
@@ -1073,6 +1106,7 @@ impl Workspace {
 
     fn ensure_noted_paper(&mut self) {
         if let Some(paper) = self.notes.take_nonempty_write()
+            && !paper.id.is_local()
             && self.dashboard.needs_note_membership(&paper.id)
         {
             self.ensure_paper_membership(paper, true);
@@ -1153,6 +1187,11 @@ impl Workspace {
         let Some(reader) = &self.reader else {
             return;
         };
+        // Local PDFs live in their own section; bookmarking must not pull
+        // them into Saved papers.
+        if reader.paper.id.is_local() {
+            return;
+        }
 
         let paper = &reader.paper;
         let id = &paper.id;
@@ -1199,8 +1238,12 @@ impl Workspace {
                     self.dashboard.thumbnails.get_mut().retry_pages();
                 }
                 Some(reader::Action::Retry) => {
+                    let local_path = self
+                        .local_pdfs
+                        .store()
+                        .and_then(|store| store.pdf_path(&reader.paper.id));
                     if let Some(loads) = &mut self.pdf_loads {
-                        loads.request(&reader.paper, LoadMode::Retry);
+                        loads.request_local(&reader.paper, LoadMode::Retry, local_path);
                         reader.begin_retry();
                     }
                 }
@@ -1213,6 +1256,11 @@ impl Workspace {
         if self.on_reading_queue() {
             let action = self.dashboard.queue.key(key);
             self.apply_queue_action(action);
+            return;
+        }
+        if self.destination == Destination::LocalPdfs {
+            let action = self.local_pdfs.key(key);
+            self.apply_local_pdfs_action(action);
             return;
         }
         if self.handle_project_key(KeyEvent::from(key)) {
@@ -1237,6 +1285,44 @@ impl Workspace {
             } else {
                 reader.focus_notes_on_open = true;
             }
+        }
+    }
+
+    pub(in crate::workspace) fn apply_local_pdfs_action(
+        &mut self,
+        action: Option<local_pdfs::Action>,
+    ) {
+        match action {
+            Some(local_pdfs::Action::Open(paper)) => self.open_local_pdf(paper),
+            Some(local_pdfs::Action::Import) => {
+                self.cancel_pending_input();
+                self.local_import = Some(Box::new(local_pdfs::Dialog::new()));
+            }
+            Some(local_pdfs::Action::Remove(record)) => {
+                self.confirmation = Some(confirmation::Confirmation::remove_local_pdf(&record));
+            }
+            None => {}
+        }
+    }
+
+    pub(in crate::workspace) fn finish_local_import(
+        &mut self,
+        outcome: Option<local_pdfs::DialogOutcome>,
+    ) {
+        match outcome {
+            Some(local_pdfs::DialogOutcome::Close) => self.local_import = None,
+            Some(local_pdfs::DialogOutcome::Imported {
+                record,
+                already_imported,
+            }) => {
+                self.local_import = None;
+                self.local_pdfs.refresh();
+                self.local_pdfs.select(&record.paper.id);
+                if already_imported {
+                    self.open_local_pdf(record.paper.clone());
+                }
+            }
+            None => {}
         }
     }
 

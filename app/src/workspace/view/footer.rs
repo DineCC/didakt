@@ -689,8 +689,11 @@ pub(super) fn place(workspace: &Workspace, layout: &mut WorkspaceLayout) {
         (layout.paper, true)
     };
     let content = if framed { pane_content(pane) } else { pane };
-    let paper_list =
-        saved || project_papers || workspace.notes_screen() || workspace.activity_screen();
+    let paper_list = saved
+        || project_papers
+        || workspace.notes_screen()
+        || workspace.activity_screen()
+        || workspace.destination == Destination::LocalPdfs;
     let min_body_rows = if saved && workspace.dashboard.scope_visible() {
         SAVED_SCOPE_ROWS
     } else {
@@ -759,6 +762,22 @@ pub(super) fn place(workspace: &Workspace, layout: &mut WorkspaceLayout) {
         } else if content.height >= 14 {
             footer.disabled_shortcuts(&[("Enter", "Edit"), ("p", "Paper"), ("o", "Notebook")]);
         }
+    } else if workspace.destination == Destination::LocalPdfs
+        && workspace.focus.get() == Focus::Content
+    {
+        if workspace.local_pdfs.count() > 0 {
+            footer.open_shortcut("Open");
+            footer.shortcut(
+                StatusCommand::Key(KeyCode::Char(REMOVE_PAPER_KEY)),
+                REMOVE_PAPER_HINT,
+                "Remove",
+            );
+        }
+        footer.shortcut(
+            StatusCommand::Key(KeyCode::Char(super::super::local_pdfs::IMPORT_KEY)),
+            "o",
+            "Import PDF",
+        );
     } else if saved {
         saved_controls(workspace, &mut footer, content);
 

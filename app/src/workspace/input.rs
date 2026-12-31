@@ -19,8 +19,8 @@ use super::{
     confirmation::{Confirmation, ConfirmedAction, DialogAction},
     keybindings::{
         ACTIONS_KEY, CLEAR_SAVED_FILTERS_KEY, EXPORT_KEY, INSERT_SOURCE_KEY, KEYBINDINGS_KEY,
-        NOTEBOOK_SOURCES_KEY, OPEN_NOTEBOOK_KEY, OPEN_QUEUE_KEY, PrefixInput, REMOVE_PAPER_KEY,
-        SETTINGS_KEY,
+        NOTEBOOK_SOURCES_KEY, OPEN_NOTEBOOK_KEY, OPEN_QUEUE_KEY, PDF_DARK_MODE_KEY, PrefixInput,
+        REMOVE_PAPER_KEY, SETTINGS_KEY,
     },
     notebook_sources::SourceLink,
     paper_side,
@@ -79,6 +79,7 @@ impl Workspace {
 
         // Bracket pastes outside text fields too, so clipboard text cannot trigger local shortcuts.
         self.zotero.is_some()
+            || self.local_import.is_some()
             || self.export_dialog.is_some()
             || self.source_dialog.is_some()
             || self.about.is_some()
@@ -121,6 +122,9 @@ impl Workspace {
         }
 
         if let Some(dialog) = &mut self.zotero {
+            return dialog.paste(&text);
+        }
+        if let Some(dialog) = &mut self.local_import {
             return dialog.paste(&text);
         }
         if let Some(dialog) = &mut self.export_dialog {
@@ -266,6 +270,16 @@ impl Workspace {
             if dialog.key(key, &self.dashboard) {
                 self.zotero = None;
             }
+            return ControlFlow::Continue(());
+        }
+        if self.local_import.is_some() {
+            let outcome = {
+                let store = self.local_pdfs.store().cloned();
+                self.local_import
+                    .as_mut()
+                    .and_then(|dialog| dialog.key(key, store.as_ref()))
+            };
+            self.finish_local_import(outcome);
             return ControlFlow::Continue(());
         }
         self.project_ui.clear_feedback();
@@ -735,6 +749,15 @@ impl Workspace {
             'z' | 'u' => self.toggle_workspace_expansion(),
             'A' => self.open_about(),
             SETTINGS_KEY => self.open_settings(),
+            // In the chat pane prefix+d changes the explanation level; in
+            // the reader it toggles PDF dark mode.
+            PDF_DARK_MODE_KEY
+                if self.focus.get() == Focus::Content
+                    && self.browse.is_none()
+                    && self.reader.is_some() =>
+            {
+                self.toggle_pdf_dark_mode()
+            }
             KEYBINDINGS_KEY => self.open_shortcut_help(),
             OPEN_NOTEBOOK_KEY
                 if self.notebook.appended.is_some() && !self.direct_notebook_shortcut() =>
@@ -1069,6 +1092,19 @@ impl Workspace {
             if dialog.mouse(mouse) {
                 self.export_dialog = None;
             }
+            return true;
+        }
+        if self.local_import.is_some() {
+            if mouse.kind == MouseEventKind::Moved {
+                return self.update_mouse_hover(mouse, screen);
+            }
+            let outcome = {
+                let store = self.local_pdfs.store().cloned();
+                self.local_import
+                    .as_mut()
+                    .and_then(|dialog| dialog.mouse(mouse, store.as_ref()))
+            };
+            self.finish_local_import(outcome);
             return true;
         }
 
@@ -2191,6 +2227,9 @@ impl Workspace {
                             }
                             None => {}
                         }
+                    } else if self.destination == Destination::LocalPdfs {
+                        let action = self.local_pdfs.click(point);
+                        self.apply_local_pdfs_action(action);
                     } else {
                         let action = self.dashboard.click(point);
                         self.apply_library_action(action);
@@ -2374,6 +2413,12 @@ impl Workspace {
                     }
                     ConfirmedAction::Quit => {
                         self.quit_confirmed = self.flush_notes_for_exit();
+                    }
+                    ConfirmedAction::RemoveLocalPdf(id) => {
+                        if let Some(store) = self.local_pdfs.store() {
+                            let _ = store.remove(&id);
+                        }
+                        self.local_pdfs.refresh();
                     }
                     ConfirmedAction::Remove(id, expected) => {
                         // A pending note autosave would otherwise add the paper back.

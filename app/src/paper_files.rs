@@ -3,6 +3,12 @@ use std::io;
 use crate::paper::PaperId;
 
 pub(crate) fn file_stem(id: &PaperId) -> io::Result<String> {
+    if let PaperId::Local { local_digest } = id {
+        PaperId::local(local_digest)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid local PDF"))?;
+        return Ok(format!("local-{local_digest}"));
+    }
+
     if let PaperId::Zotero {
         zotero_id,
         pdf_digest,
@@ -98,7 +104,9 @@ pub(crate) fn file_stem(id: &PaperId) -> io::Result<String> {
 
 // Notes and cached arrivals share the same exact edition filename.
 pub(crate) fn external_edition(stem: &str) -> Option<PaperId> {
-    let id = if let Some(local) = stem.strip_prefix("zotero-") {
+    let id = if let Some(digest) = stem.strip_prefix("local-") {
+        PaperId::local(digest)?
+    } else if let Some(local) = stem.strip_prefix("zotero-") {
         let (work, digest) = match local.split_once('-') {
             Some((work, digest)) => (work, Some(digest)),
             None => (local, None),

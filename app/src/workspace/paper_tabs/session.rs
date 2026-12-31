@@ -29,6 +29,7 @@ struct Checkpoint {
 #[derive(Deserialize, Serialize)]
 enum View {
     Saved,
+    LocalPdfs,
     AllNotes,
     Activity,
     ReadingQueue,
@@ -46,6 +47,7 @@ impl Workspace {
     fn session_view(&self) -> View {
         match self.destination {
             Destination::Saved => View::Saved,
+            Destination::LocalPdfs => View::LocalPdfs,
             Destination::AllNotes => View::AllNotes,
             Destination::Activity => View::Activity,
             Destination::ReadingQueue => View::ReadingQueue,
@@ -348,6 +350,7 @@ impl Workspace {
     fn restore_view(&mut self, view: View) {
         let destination = match view {
             View::Saved => Destination::Saved,
+            View::LocalPdfs => Destination::LocalPdfs,
             View::AllNotes => Destination::AllNotes,
             View::Activity => Destination::Activity,
             View::ReadingQueue => Destination::ReadingQueue,

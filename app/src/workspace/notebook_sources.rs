@@ -16,6 +16,7 @@ const EUROPE_PMC_PREFIX: &str = "didakt://europe-pmc/";
 const DOAJ_PREFIX: &str = "didakt://doaj/";
 const OPENALEX_PREFIX: &str = "didakt://openalex/";
 const ZOTERO_PREFIX: &str = "didakt://zotero/";
+const LOCAL_PREFIX: &str = "didakt://local/";
 const SOURCE_PREFIX: &str = "didakt://arxiv/";
 const PAGE_QUERY_PREFIX: &str = "?p=";
 // A validated identifier needs only its legacy archive slash escaped.
@@ -175,6 +176,9 @@ impl SourceLink {
             } => {
                 format!("{OPENALEX_PREFIX}{openalex_id}/{pdf_digest}")
             }
+            PaperId::Local { local_digest } => {
+                format!("{LOCAL_PREFIX}{local_digest}")
+            }
         };
 
         if let Some(page) = self.page {
@@ -197,6 +201,8 @@ impl SourceLink {
         } else if let Some(path) = edition.strip_prefix(REPOSITORY_PREFIX) {
             let (work, digest) = path.split_once('/')?;
             PaperId::repository_edition(work, digest)?
+        } else if let Some(digest) = edition.strip_prefix(LOCAL_PREFIX) {
+            PaperId::local(digest)?
         } else if let Some(path) = edition.strip_prefix(ZOTERO_PREFIX) {
             let (work, digest) = path.split_once('/')?;
             PaperId::zotero(work, Some(digest))?
