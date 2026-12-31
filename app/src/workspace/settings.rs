@@ -98,6 +98,8 @@ pub(super) struct EditorSettings {
     pub(super) inbox_provider: Sources,
     pub(super) auto_copy: bool,
     pdf_fit: PdfFit,
+    #[serde(default = "horizontal_wheel_default")]
+    pub(super) horizontal_wheel: bool,
     chat_level: ExplanationLevel,
     pub(super) reader_sidebar: bool,
     pub(super) sidebar_tab: Option<PaperSideMode>,
@@ -115,12 +117,19 @@ impl Default for EditorSettings {
             inbox_provider: Sources::default(),
             auto_copy: true,
             pdf_fit: PdfFit::default(),
+            horizontal_wheel: true,
             chat_level: ExplanationLevel::default(),
             reader_sidebar: true,
             sidebar_tab: None,
             theme: ThemeName::default(),
         }
     }
+}
+
+// Settings files written before the horizontal-wheel toggle existed keep
+// the historical behavior: horizontal wheel pans the reader.
+fn horizontal_wheel_default() -> bool {
+    true
 }
 
 // A bad theme name must not reset the editor or the user's provider choices.
@@ -1096,6 +1105,21 @@ mod tests {
         assert!(restored.include_without_pdf);
         assert_eq!(restored.browse_sources(), Sources::ARXIV);
         assert_eq!(restored.inbox_sources(), Sources::OPEN_ALEX);
+    }
+
+    #[test]
+    fn horizontal_wheel_defaults_on_for_old_files_and_round_trips() {
+        // Settings files written before the toggle existed have no field.
+        let settings: EditorSettings = serde_json::from_str("{}").unwrap();
+        assert!(settings.horizontal_wheel);
+
+        let off = EditorSettings {
+            horizontal_wheel: false,
+            ..settings
+        };
+        let saved = serde_json::to_vec(&off).unwrap();
+        let restored: EditorSettings = serde_json::from_slice(&saved).unwrap();
+        assert!(!restored.horizontal_wheel);
     }
 
     #[test]

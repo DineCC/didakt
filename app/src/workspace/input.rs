@@ -32,12 +32,14 @@ use super::{
     view,
 };
 
-fn reader_wheel_key(kind: MouseEventKind) -> Option<KeyCode> {
+fn reader_wheel_key(kind: MouseEventKind, horizontal_wheel: bool) -> Option<KeyCode> {
     match kind {
         MouseEventKind::ScrollUp => Some(KeyCode::Up),
         MouseEventKind::ScrollDown => Some(KeyCode::Down),
-        MouseEventKind::ScrollLeft => Some(KeyCode::Char('[')),
-        MouseEventKind::ScrollRight => Some(KeyCode::Char(']')),
+        // With the horizontal wheel off, sideways ticks are ignored so the
+        // page stays put horizontally; the [ and ] keys still pan.
+        MouseEventKind::ScrollLeft if horizontal_wheel => Some(KeyCode::Char('[')),
+        MouseEventKind::ScrollRight if horizontal_wheel => Some(KeyCode::Char(']')),
         _ => None,
     }
 }
@@ -987,6 +989,17 @@ impl Workspace {
 
     /// Route mouse events through the topmost dialog before the workspace. Returns whether to redraw.
     pub fn handle_mouse(&mut self, mouse: MouseEvent, screen: Rect) -> bool {
+        // Horizontal wheel off: sideways ticks are ignored everywhere, so
+        // nothing pans or scrolls sideways; vertical wheel is unaffected.
+        if !self.editor_settings.horizontal_wheel
+            && matches!(
+                mouse.kind,
+                MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+            )
+        {
+            return false;
+        }
+
         if mouse.kind != MouseEventKind::Moved {
             self.session_input();
         }
@@ -1162,7 +1175,7 @@ impl Workspace {
         // Rebuilding the layout and sidebar for every tick can leave a reversal
         // queued behind several frames of movement in the old direction.
         if mouse.modifiers.is_empty()
-            && let Some(key) = reader_wheel_key(mouse.kind)
+            && let Some(key) = reader_wheel_key(mouse.kind, self.editor_settings.horizontal_wheel)
             && self.over_reader(mouse, screen)
         {
             self.pane_drag = None;

@@ -1024,7 +1024,7 @@ fn prefix_feedback_and_searchable_help_keep_the_workspace_underneath() {
 fn open_theme_picker(workspace: &mut Workspace) {
     prefix(workspace, 's');
     press(workspace, KeyCode::Tab);
-    for _ in 0..6 {
+    for _ in 0..7 {
         press(workspace, KeyCode::Down);
     }
     press(workspace, KeyCode::Enter);
@@ -1236,7 +1236,7 @@ fn general_settings_scroll_resize_cancel_and_reopen_per_library() {
     prefix(&mut workspace, 's');
     assert_eq!(text(&draw(&workspace, 80, 24)), initial);
     press(&mut workspace, KeyCode::Enter);
-    for value in ["‹ Off ›", "‹ Fit page ›", "‹ Advanced ›"] {
+    for value in ["‹ Off ›", "‹ Fit page ›", "‹ Off ›", "‹ Advanced ›"] {
         press(&mut workspace, KeyCode::Down);
         press(&mut workspace, KeyCode::Right);
         let compact = text(&draw(&workspace, 28, 6));
@@ -1510,6 +1510,7 @@ fn settings_content_stops_at_the_first_and_last_controls() {
             (KeyCode::Char('k'), "Input mode"),
             (KeyCode::Char('j'), "Auto-copy text"),
             (KeyCode::Char('j'), "Open PDFs at"),
+            (KeyCode::Char('j'), "Horizontal wheel"),
             (KeyCode::Char('j'), "Chat level"),
             (KeyCode::Left, "Chat level"),
             (KeyCode::Char('j'), "Reader sidebar"),
@@ -1625,6 +1626,7 @@ fn settings_marks_only_the_focused_general_row() {
         "Input mode",
         "Auto-copy text",
         "Open PDFs at",
+        "Horizontal wheel",
         "Chat level",
         "Reader sidebar",
         "Default tab",
@@ -1634,6 +1636,7 @@ fn settings_marks_only_the_focused_general_row() {
         "Mode",
         "Auto-copy",
         "PDF",
+        "H-wheel",
         "Level",
         "Sidebar",
         "Tab",

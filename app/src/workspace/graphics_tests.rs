@@ -2278,6 +2278,28 @@ fn wheel_pans_the_zoomed_pdf_in_both_directions() {
         "Scrolling left must restore the original crop"
     );
 
+    // With the horizontal wheel off, sideways ticks do nothing, while the
+    // [ and ] keys and the vertical wheel keep working.
+    workspace.editor_settings.horizontal_wheel = false;
+    wheel(&mut workspace, MouseEventKind::ScrollRight);
+    assert!(
+        raster_cells(&workspace) == original,
+        "Horizontal wheel off must not pan right"
+    );
+    press(&mut workspace, KeyCode::Char(']'));
+    assert!(
+        raster_cells(&workspace) == shifted,
+        "The ] key must still pan with the horizontal wheel off"
+    );
+    wheel(&mut workspace, MouseEventKind::ScrollLeft);
+    assert!(
+        raster_cells(&workspace) == shifted,
+        "Horizontal wheel off must not pan left"
+    );
+    press(&mut workspace, KeyCode::Char('['));
+    assert!(raster_cells(&workspace) == original);
+    workspace.editor_settings.horizontal_wheel = true;
+
     wheel(&mut workspace, MouseEventKind::ScrollDown);
     assert_eq!(workspace.active_document().unwrap().2.pdf_scroll_row, 1);
 

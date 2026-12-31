@@ -10,10 +10,10 @@ use super::{
 };
 use crate::{scrollbar::ListRows, theme};
 
-const GENERAL_HEIGHT: u16 = SECTION_HEIGHT + 2;
-const GROUPED_ROW_OFFSETS: [u16; 7] = [2, 3, 6, 7, 8, 9, 10];
-const SPACIOUS_ROW_OFFSETS: [u16; 7] = [2, 4, 8, 10, 12, 14, 16];
-const SPACIOUS_HEIGHT: u16 = 17;
+const GENERAL_HEIGHT: u16 = SECTION_HEIGHT + 3;
+const GROUPED_ROW_OFFSETS: [u16; 8] = [2, 3, 6, 7, 8, 9, 10, 11];
+const SPACIOUS_ROW_OFFSETS: [u16; 8] = [2, 4, 8, 10, 12, 14, 16, 18];
+const SPACIOUS_HEIGHT: u16 = 19;
 const SIDEBAR_TABS: [Option<PaperSideMode>; 4] = [
     None,
     Some(PaperSideMode::Chat),
@@ -39,6 +39,7 @@ pub(super) enum Preference {
     InputMode,
     AutoCopy,
     PdfFit,
+    HorizontalWheel,
     ChatLevel,
     ReaderSidebar,
     SidebarTab,
@@ -46,10 +47,11 @@ pub(super) enum Preference {
 }
 
 impl Preference {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::InputMode,
         Self::AutoCopy,
         Self::PdfFit,
+        Self::HorizontalWheel,
         Self::ChatLevel,
         Self::ReaderSidebar,
         Self::SidebarTab,
@@ -60,7 +62,8 @@ impl Preference {
         match self {
             Self::InputMode => Control::Row(Self::AutoCopy),
             Self::AutoCopy => Control::Row(Self::PdfFit),
-            Self::PdfFit => Control::Row(Self::ChatLevel),
+            Self::PdfFit => Control::Row(Self::HorizontalWheel),
+            Self::HorizontalWheel => Control::Row(Self::ChatLevel),
             Self::ChatLevel => Control::Row(Self::ReaderSidebar),
             Self::ReaderSidebar => Control::Row(Self::SidebarTab),
             Self::SidebarTab => Control::Row(Self::Theme),
@@ -73,7 +76,8 @@ impl Preference {
             Self::InputMode => Control::Row(Self::InputMode),
             Self::AutoCopy => Control::Row(Self::InputMode),
             Self::PdfFit => Control::Row(Self::AutoCopy),
-            Self::ChatLevel => Control::Row(Self::PdfFit),
+            Self::HorizontalWheel => Control::Row(Self::PdfFit),
+            Self::ChatLevel => Control::Row(Self::HorizontalWheel),
             Self::ReaderSidebar => Control::Row(Self::ChatLevel),
             Self::SidebarTab => Control::Row(Self::ReaderSidebar),
             Self::Theme => Control::Row(Self::SidebarTab),
@@ -85,10 +89,12 @@ impl Preference {
             (Self::InputMode, false) => "Input mode",
             (Self::AutoCopy, false) => "Auto-copy text",
             (Self::PdfFit, false) => "Open PDFs at",
+            (Self::HorizontalWheel, false) => "Horizontal wheel",
             (Self::ChatLevel, false) => "Chat level",
             (Self::InputMode, true) => "Mode",
             (Self::AutoCopy, true) => "Auto-copy",
             (Self::PdfFit, true) => "PDF",
+            (Self::HorizontalWheel, true) => "H-wheel",
             (Self::ChatLevel, true) => "Level",
             (Self::ReaderSidebar, false) => "Reader sidebar",
             (Self::ReaderSidebar, true) => "Sidebar",
@@ -129,6 +135,7 @@ impl SettingsDialog {
             }
             Preference::AutoCopy => draft.auto_copy = !right,
             Preference::PdfFit => draft.pdf_fit = if right { PdfFit::Page } else { PdfFit::Width },
+            Preference::HorizontalWheel => draft.horizontal_wheel = !right,
             Preference::ChatLevel => {
                 let levels = super::ExplanationLevel::ALL;
                 let edge = if right { levels.last() } else { levels.first() };
@@ -169,6 +176,7 @@ impl SettingsDialog {
                     PdfFit::Page => PdfFit::Width,
                 };
             }
+            Preference::HorizontalWheel => draft.horizontal_wheel = !draft.horizontal_wheel,
             Preference::ChatLevel => draft.chat_level = draft.chat_level.step(forward),
             Preference::ReaderSidebar => draft.reader_sidebar = !draft.reader_sidebar,
             Preference::SidebarTab => self.step_sidebar_tab(forward, true),
@@ -188,6 +196,7 @@ impl SettingsDialog {
             ),
             Preference::AutoCopy => (["On", "Off"], draft.auto_copy),
             Preference::PdfFit => (["Fit width", "Fit page"], draft.pdf_fit == PdfFit::Width),
+            Preference::HorizontalWheel => (["On", "Off"], draft.horizontal_wheel),
             Preference::ChatLevel => return stepper(area, draft.chat_level.label()),
             Preference::ReaderSidebar => (["Show", "Hide"], draft.reader_sidebar),
             Preference::SidebarTab => {
