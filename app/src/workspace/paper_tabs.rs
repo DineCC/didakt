@@ -297,15 +297,16 @@ impl Workspace {
 
         let incoming = tab.suspended_draft(id).cloned();
 
-        if tab.reader.is_loading()
-            && let Some(loads) = &mut self.pdf_loads
-        {
-            let mode = if tab.reader.restoring || tab.reader.activity_visit.is_some() {
-                LoadMode::Restore
-            } else {
-                LoadMode::Open
-            };
-            loads.request(&tab.reader.paper, mode);
+        if tab.reader.is_loading() {
+            let local_path = self.local_pdf_path(&tab.reader.paper.id);
+            if let Some(loads) = &mut self.pdf_loads {
+                let mode = if tab.reader.restoring || tab.reader.activity_visit.is_some() {
+                    LoadMode::Restore
+                } else {
+                    LoadMode::Open
+                };
+                loads.request_local(&tab.reader.paper, mode, local_path);
+            }
         }
 
         if let Some(viewport) = tab.viewport {

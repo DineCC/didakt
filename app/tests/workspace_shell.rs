@@ -195,10 +195,9 @@ fn sidebar_glyphs_keep_labels_aligned_in_normal_and_narrow_layouts() {
 
     prefix(&mut workspace, 'r');
     let narrow = text(&draw(&workspace, 12, 15));
-    assert!(
-        (narrow.contains("⚑  Saved…") || narrow.contains("  Saved…")) && narrow.contains("0 pap…"),
-        "{narrow}"
-    );
+    // The extra Local PDFs entry scrolls Saved papers out of this tiny
+    // sidebar; the selected Browse entry stays visible instead.
+    assert!(narrow.contains("Brow…"), "{narrow}");
     assert!(!narrow.contains("Follo…"), "{narrow}");
 }
 
@@ -1012,9 +1011,10 @@ fn prefix_feedback_and_searchable_help_keep_the_workspace_underneath() {
     press(&mut workspace, KeyCode::Esc);
     assert_eq!(draw(&workspace, COLUMNS, ROWS), initial);
 
-    press(&mut workspace, KeyCode::Char('j'));
-    press(&mut workspace, KeyCode::Char('j'));
-    press(&mut workspace, KeyCode::Char('j'));
+    // Saved papers, Local PDFs, Reading queue, All notes, then Browse.
+    for _ in 0..4 {
+        press(&mut workspace, KeyCode::Char('j'));
+    }
     press(&mut workspace, KeyCode::Enter);
     let browse = text(&draw(&workspace, COLUMNS, ROWS));
     assert!(browse.contains("Subjects"), "{browse}");
@@ -2814,9 +2814,9 @@ fn mouse_focus_divider_and_browse_routing_follow_the_rendered_workspace() {
     assert_eq!(draw(&workspace, COLUMNS, ROWS), restored);
 
     prefix(&mut workspace, 'r');
-    press(&mut workspace, KeyCode::Char('j'));
-    press(&mut workspace, KeyCode::Char('j'));
-    press(&mut workspace, KeyCode::Char('j'));
+    for _ in 0..4 {
+        press(&mut workspace, KeyCode::Char('j'));
+    }
     press(&mut workspace, KeyCode::Enter);
     let destination = text(&draw(&workspace, COLUMNS, ROWS));
     assert!(destination.contains("Subjects"), "{destination}");
@@ -2935,10 +2935,11 @@ fn sidebar_focus_moves_without_activating_another_saved_destination() {
 
     press(&mut workspace, KeyCode::Down);
     let moved = draw(&workspace, COLUMNS, ROWS);
+    // One step down from Saved papers is Local PDFs.
     let queue = moved
         .area
         .positions()
-        .find(|&point| matches!(moved[point].symbol(), "≡" | ""))
+        .find(|&point| matches!(moved[point].symbol(), "▦" | ""))
         .unwrap();
     assert_eq!(moved[active].symbol(), "▏");
     for row in queue.y..queue.y + 2 {
@@ -3542,4 +3543,102 @@ fn sidebar_tab_cycles_independently_of_visibility_and_persists_on_apply() {
     let settings = text(&draw(&restored, 144, 43));
     assert!(settings.contains("‹ Citations ›"));
     assert!(settings.contains("● Show"));
+}
+
+#[test]
+fn local_pdfs_section_imports_opens_and_removes_a_local_pdf() {
+    let profile = tempfile::tempdir().unwrap();
+    let library = profile.path().join("library");
+    let cache = profile.path().join("pdf");
+    let mut workspace = Workspace::with_profile(library.clone(), cache.clone()).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("website/static/papers/0006368.pdf");
+
+    // Sidebar: Saved papers, then Local PDFs.
+    draw(&workspace, COLUMNS, ROWS);
+    press(&mut workspace, KeyCode::Down);
+    press(&mut workspace, KeyCode::Enter);
+    let section = text(&draw(&workspace, COLUMNS, ROWS));
+    assert!(section.contains("No local PDFs yet"), "{section}");
+
+    // Import through the dialog: o, paste path, Enter to review, y to import.
+    press(&mut workspace, KeyCode::Char('o'));
+    assert!(workspace.handle_paste(source.display().to_string()));
+    press(&mut workspace, KeyCode::Enter);
+    let review = text(&draw(&workspace, COLUMNS, ROWS));
+    assert!(review.contains("Review local PDF import"), "{review}");
+    assert!(review.contains("12 pages"), "{review}");
+    press(&mut workspace, KeyCode::Char('y'));
+    let listed = text(&draw(&workspace, COLUMNS, ROWS));
+    assert!(listed.contains("pone.0006368"), "{listed}");
+
+    // The copy lives in the library, not the PDF cache.
+    let copies: Vec<_> = fs::read_dir(library.join("local-pdfs"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pdf"))
+        .collect();
+    assert_eq!(copies.len(), 1);
+    assert!(
+        !cache.exists()
+            || fs::read_dir(&cache)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .all(|entry| entry.path().extension().is_none_or(|ext| ext != "pdf")),
+        "local PDF must not be copied into the cache"
+    );
+
+    // It does not appear in Saved papers.
+    press(&mut workspace, KeyCode::Tab);
+    press(&mut workspace, KeyCode::Up);
+    press(&mut workspace, KeyCode::Enter);
+    wait_for_worker(&mut workspace, |workspace| {
+        text(&draw(workspace, COLUMNS, ROWS)).contains("Saved papers")
+    });
+    assert!(!text(&draw(&workspace, COLUMNS, ROWS)).contains("pone.0006368"));
+
+    // Back to Local PDFs and open it in the reader.
+    press(&mut workspace, KeyCode::Tab);
+    press(&mut workspace, KeyCode::Down);
+    press(&mut workspace, KeyCode::Enter);
+    press(&mut workspace, KeyCode::Enter);
+    wait_for_worker(&mut workspace, |workspace| {
+        workspace.active_document().is_some()
+    });
+    let (paper, document, _) = workspace.active_document().unwrap();
+    assert!(matches!(paper.id, PaperId::Local { .. }));
+    assert_eq!(document.page_count(), 12);
+    assert!(document.path().starts_with(library.join("local-pdfs")));
+
+    // Esc returns to the section; x asks before removing the library copy.
+    press(&mut workspace, KeyCode::Esc);
+    let back = text(&draw(&workspace, COLUMNS, ROWS));
+    assert!(back.contains("pone.0006368"), "{back}");
+    // Importing the same file again opens the existing copy, no duplicate.
+    press(&mut workspace, KeyCode::Char('o'));
+    assert!(workspace.handle_paste(source.display().to_string()));
+    press(&mut workspace, KeyCode::Enter);
+    let again = text(&draw(&workspace, COLUMNS, ROWS));
+    assert!(again.contains("already in Local PDFs"), "{again}");
+    press(&mut workspace, KeyCode::Char('y'));
+    wait_for_worker(&mut workspace, |workspace| {
+        workspace.active_document().is_some()
+    });
+    assert_eq!(
+        fs::read_dir(library.join("local-pdfs"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pdf"))
+            .count(),
+        1
+    );
+    press(&mut workspace, KeyCode::Esc);
+
+    press(&mut workspace, KeyCode::Char('x'));
+    let confirm = text(&draw(&workspace, COLUMNS, ROWS));
+    assert!(confirm.contains("Remove local PDF?"), "{confirm}");
+    press(&mut workspace, KeyCode::Right);
+    press(&mut workspace, KeyCode::Enter);
+    let removed = text(&draw(&workspace, COLUMNS, ROWS));
+    assert!(removed.contains("No local PDFs yet"), "{removed}");
+    assert!(source.exists(), "original file is untouched");
 }

@@ -122,6 +122,7 @@ impl Dialog {
 
         let (source, date_label) = match &paper.id {
             PaperId::Zotero { .. } => (String::new(), "Published"),
+            PaperId::Local { .. } => ("Local PDF".into(), "Published"),
             PaperId::ArxivRecord { .. } => (paper.id.source_url(), "Submitted"),
             PaperId::Repository { .. } => (paper.id.label(), "Posted"),
             PaperId::Record { .. }

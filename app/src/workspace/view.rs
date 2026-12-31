@@ -326,6 +326,7 @@ pub(super) fn draw(frame: &mut Frame, workspace: &Workspace) {
         super::sidebar::Presentation {
             counts: super::sidebar::Counts {
                 saved: workspace.dashboard.saved_count(),
+                local_pdfs: workspace.local_pdfs.count(),
                 inbox,
                 loading,
                 up_next: workspace.dashboard.queue.up_next_count(),
@@ -419,6 +420,8 @@ pub(super) fn hover_dialog_actions(frame: &mut Frame, workspace: &Workspace) {
     if let Some(dialog) = &workspace.about {
         dialog.hover(frame, &hover);
     } else if let Some(dialog) = &workspace.zotero {
+        dialog.hover(frame, &hover);
+    } else if let Some(dialog) = &workspace.local_import {
         dialog.hover(frame, &hover);
     } else if let Some(dialog) = &workspace.export_dialog {
         dialog.hover(frame, &hover);
@@ -581,6 +584,13 @@ fn draw_paper(frame: &mut Frame, layout: &WorkspaceLayout, workspace: &Workspace
         if allow_hover {
             reader.hover_actions(frame, &hover);
         }
+    } else if workspace.destination == super::sidebar::Destination::LocalPdfs {
+        workspace.dashboard.hide();
+        workspace.local_pdfs.draw(
+            frame,
+            paper_list_content(area, inner),
+            focused && allow_hover,
+        );
     } else if workspace.on_reading_queue() {
         workspace.dashboard.hide();
         workspace

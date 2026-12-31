@@ -7,6 +7,7 @@ pub mod conversation_storage;
 pub mod discovery;
 pub mod library;
 mod loading;
+pub(crate) mod local_pdfs;
 mod markdown;
 mod math;
 mod openalex;

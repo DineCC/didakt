@@ -98,6 +98,18 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ),
     ("Paper lists", "a, ↑/↓, Enter", "Choose a paper action"),
     ("Saved papers", "i", "Import from Zotero"),
+    ("Local PDFs", "o", "Import a local PDF"),
+    ("Local PDFs", "Enter", "Open the selected PDF"),
+    (
+        "Local PDFs",
+        REMOVE_PAPER_HINT,
+        "Remove the selected local PDF",
+    ),
+    (
+        "Import local PDF",
+        "Enter / y",
+        "Review file / confirm import",
+    ),
     ("Saved papers", "/", "Search title, authors or paper ID"),
     ("Saved papers", "f", "Choose saved subjects"),
     (
