@@ -98,6 +98,8 @@ pub(super) struct EditorSettings {
     pub(super) inbox_provider: Sources,
     pub(super) auto_copy: bool,
     pdf_fit: PdfFit,
+    #[serde(default)]
+    pub(super) pdf_dark_mode: bool,
     chat_level: ExplanationLevel,
     pub(super) reader_sidebar: bool,
     pub(super) sidebar_tab: Option<PaperSideMode>,
@@ -115,6 +117,7 @@ impl Default for EditorSettings {
             inbox_provider: Sources::default(),
             auto_copy: true,
             pdf_fit: PdfFit::default(),
+            pdf_dark_mode: false,
             chat_level: ExplanationLevel::default(),
             reader_sidebar: true,
             sidebar_tab: None,
@@ -905,10 +908,39 @@ fn draw_control(frame: &mut Frame, area: Rect, label: &str, focused: bool) {
     );
 }
 
+impl SettingsDialog {
+    /// The draft value, so the page behind the dialog previews the toggle
+    /// and cancelling restores the saved setting.
+    pub(in crate::workspace) fn preview_pdf_dark_mode(&self) -> bool {
+        self.draft.pdf_dark_mode
+    }
+}
+
 impl Workspace {
     /// Return the active profile preference, including only changes saved with Apply.
     pub fn editor_input_mode(&self) -> EditorInputMode {
         self.editor_settings.input_mode
+    }
+
+    pub fn pdf_dark_mode(&self) -> bool {
+        self.editor_settings.pdf_dark_mode
+    }
+
+    /// Flip PDF dark mode from the reader and persist it like a settings
+    /// change. A failed save leaves the current mode in place.
+    pub(super) fn toggle_pdf_dark_mode(&mut self) {
+        let previous = self.editor_settings;
+        let mut settings = previous;
+        settings.pdf_dark_mode = !settings.pdf_dark_mode;
+        if let Some(path) = &self.editor_settings_path
+            && settings.save(path, previous).is_err()
+        {
+            return;
+        }
+        self.editor_settings = settings;
+        self.graphics
+            .get_mut()
+            .set_dark_mode(settings.pdf_dark_mode);
     }
 
     pub(super) fn apply_settings(&mut self, settings: EditorSettings) -> io::Result<()> {
@@ -986,6 +1018,9 @@ impl Workspace {
         self.graphics
             .get_mut()
             .set_initial_fit_page(self.editor_settings.pdf_fit == PdfFit::Page);
+        self.graphics
+            .get_mut()
+            .set_dark_mode(self.editor_settings.pdf_dark_mode);
     }
 
     pub(super) fn handle_settings(&mut self, event: Event, screen: Rect) -> bool {

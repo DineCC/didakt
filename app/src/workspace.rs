@@ -1037,6 +1037,13 @@ impl Workspace {
             .as_ref()
             .map_or(self.editor_settings.theme, SettingsDialog::preview_theme);
         self.graphics.borrow_mut().set_theme(theme);
+        let dark_mode = self
+            .settings
+            .as_ref()
+            .map_or(self.editor_settings.pdf_dark_mode, |dialog| {
+                dialog.preview_pdf_dark_mode()
+            });
+        self.graphics.borrow_mut().set_dark_mode(dark_mode);
         self.sidebar.brand.begin_frame(theme, self.overlay_open());
         self.about_logo.begin_frame(theme, false);
         self.assistant.crow.begin_frame(theme, self.overlay_open());

@@ -136,6 +136,10 @@ impl PageGraphics {
         if self.theme != theme {
             self.retire_picker();
             self.theme = theme;
+            // Dark-mode pages are recolored toward the theme's colors.
+            if self.dark_mode {
+                self.invalidate_pages();
+            }
         }
     }
 

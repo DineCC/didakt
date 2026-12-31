@@ -20,7 +20,7 @@ use crate::{
 use super::keybindings::{
     ABSTRACT_HINT, ACTIONS_HINT, ADD_PAPERS_HINT, CLEAR_SAVED_FILTERS_HINT, EDITOR_ACTIONS_HINT,
     EDITOR_RECOVERY_HINT, EXPORT_HINT, INSERT_SOURCE_HINT, NOTEBOOK_SOURCES_HINT, NOTES_RETRY_HINT,
-    OPEN_QUEUE_HINT, Prefix, REMOVE_PAPER_HINT,
+    OPEN_QUEUE_HINT, PDF_DARK_MODE_HINT, Prefix, REMOVE_PAPER_HINT,
 };
 use super::library::search::Search;
 
@@ -214,6 +214,7 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("PDF reader", "b / f", "PDF history back / forward"),
     ("PDF reader", "i", "Paper details"),
     ("PDF reader", "m", "Toggle text view when available"),
+    ("PDF reader", PDF_DARK_MODE_HINT, "Toggle PDF dark mode"),
     ("PDF reader", "/", "Find text in the PDF"),
     ("PDF reader", "Enter / Esc", "Apply / cancel Find"),
     ("PDF reader", "n / N", "Next / previous Find match"),

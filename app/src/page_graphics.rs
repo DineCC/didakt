@@ -30,6 +30,7 @@ mod links;
 mod picker;
 mod plain;
 mod raster;
+mod recolor;
 mod selection;
 mod terminal;
 mod thumbnail;
@@ -162,6 +163,7 @@ pub struct PageGraphics {
     selection: selection::Selection,
     picker_image: Option<picker::PickerImage>,
     theme: crate::theme::ThemeName,
+    dark_mode: bool,
     wheel_anchor: Option<(Position, PageHit)>,
     rasters: HashMap<usize, Arc<DynamicImage>>,
     slowest_raster: Option<(PageKey, Duration)>,
@@ -241,6 +243,7 @@ impl PageGraphics {
             selection: selection::Selection::default(),
             picker_image: None,
             theme: crate::theme::ThemeName::default(),
+            dark_mode: false,
             wheel_anchor: None,
             rasters: HashMap::new(),
             slowest_raster: None,
@@ -364,6 +367,39 @@ impl PageGraphics {
     pub fn retry(&mut self) {
         self.failed.clear();
         self.can_retry = false;
+    }
+
+    pub(crate) fn set_dark_mode(&mut self, dark_mode: bool) {
+        if self.dark_mode != dark_mode {
+            self.dark_mode = dark_mode;
+            self.invalidate_pages();
+        }
+    }
+
+    /// Drop prepared pages so they repaint with the current theme and
+    /// dark-mode setting. Source rasters keep their original colors, so
+    /// repainting does not need MuPDF to render the PDF again.
+    pub(super) fn invalidate_pages(&mut self) {
+        for job in &self.jobs {
+            job.cancel();
+        }
+        self.failed.clear();
+        self.failed_prefetch.clear();
+        self.staged_uploads.clear();
+        self.retired.extend(
+            self.prepared
+                .iter()
+                .filter_map(|(_, page)| page.uploaded_id()),
+        );
+        self.prepared.clear();
+        self.retired.extend(
+            self.backdrop
+                .pages
+                .values()
+                .filter_map(PreparedPage::uploaded_id),
+        );
+        self.backdrop = backdrop::Backdrop::default();
+        self.retire_drag_pages();
     }
 
     pub(crate) fn scroll(&mut self, position: ReadingPosition, rows: i32) -> ReadingPosition {
@@ -1747,6 +1783,7 @@ impl PageGraphics {
             .cloned()
             .unwrap_or_default();
         let marks = highlights::Marks {
+            dark: self.dark_mode,
             link: key.link.map(|index| document.links(key.page)[index].source),
             outline,
             saved,
@@ -1754,7 +1791,10 @@ impl PageGraphics {
             selection: self.selection.highlights(key),
         };
 
-        match RasterJob::start(document, key, self.backend.clone(), raster, marks) {
+        let colors = self
+            .dark_mode
+            .then(|| recolor::PageColors::from_theme(self.theme.palette()));
+        match RasterJob::start(document, key, self.backend.clone(), raster, marks, colors) {
             Ok(job) => self.jobs.push(job),
             Err(_) => {
                 self.failed.insert(key);

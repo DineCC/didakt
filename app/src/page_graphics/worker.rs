@@ -19,6 +19,7 @@ use super::{
     highlights::Marks,
     layout::PageKey,
     raster,
+    recolor::PageColors,
     terminal::{GraphicsBackend, PreparedPage},
 };
 
@@ -50,6 +51,7 @@ impl RasterJob {
         backend: GraphicsBackend,
         cached: Option<Arc<DynamicImage>>,
         marks: Marks,
+        colors: Option<PageColors>,
     ) -> io::Result<Self> {
         let source = PageSource {
             pdf_path: document.path().to_owned(),
@@ -61,7 +63,8 @@ impl RasterJob {
         let worker = thread::Builder::new()
             .name("pdf-graphics".into())
             .spawn(move || {
-                let output = prepare_page(&source, key, &backend, cached, marks, &cancellation);
+                let output =
+                    prepare_page(&source, key, &backend, cached, marks, colors, &cancellation);
                 let _ = send.send(output);
             })?;
 
@@ -108,6 +111,7 @@ fn prepare_page(
     backend: &GraphicsBackend,
     cached: Option<Arc<DynamicImage>>,
     marks: Marks,
+    colors: Option<PageColors>,
     cancelled: &AtomicBool,
 ) -> io::Result<PreparedRaster> {
     let bounds = backend.reader_bounds(key.cells);
@@ -117,7 +121,14 @@ fn prepare_page(
 
     raster::check_cancelled(cancelled)?;
 
-    let pixels = marks.paint(&raster, key.highlight.and_then(|hit| hit.current));
+    // Recolor a copy so the cached raster keeps the original colors and
+    // toggling dark mode never needs MuPDF to render the page again.
+    // Highlights paint afterwards so they stay readable on the dark page.
+    let page = match colors {
+        Some(colors) => Arc::new(colors.apply(&raster)),
+        None => Arc::clone(&raster),
+    };
+    let pixels = marks.paint(&page, key.highlight.and_then(|hit| hit.current));
     let page = backend.prepare_reader_page(&pixels, key.cells, key.crop, bounds)?;
 
     // A resize can invalidate a page while the terminal upload is being encoded.

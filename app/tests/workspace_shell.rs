@@ -1024,7 +1024,7 @@ fn prefix_feedback_and_searchable_help_keep_the_workspace_underneath() {
 fn open_theme_picker(workspace: &mut Workspace) {
     prefix(workspace, 's');
     press(workspace, KeyCode::Tab);
-    for _ in 0..6 {
+    for _ in 0..7 {
         press(workspace, KeyCode::Down);
     }
     press(workspace, KeyCode::Enter);
@@ -1236,7 +1236,7 @@ fn general_settings_scroll_resize_cancel_and_reopen_per_library() {
     prefix(&mut workspace, 's');
     assert_eq!(text(&draw(&workspace, 80, 24)), initial);
     press(&mut workspace, KeyCode::Enter);
-    for value in ["‹ Off ›", "‹ Fit page ›", "‹ Advanced ›"] {
+    for value in ["‹ Off ›", "‹ Fit page ›", "‹ Off ›", "‹ Advanced ›"] {
         press(&mut workspace, KeyCode::Down);
         press(&mut workspace, KeyCode::Right);
         let compact = text(&draw(&workspace, 28, 6));
@@ -1371,6 +1371,45 @@ fn editor_settings_apply_to_one_profile_and_survive_reopening() {
         open_profile(profile.path()).editor_input_mode(),
         EditorInputMode::Standard
     );
+}
+
+#[test]
+fn pdf_dark_mode_setting_applies_and_survives_reopening() {
+    let profile = tempfile::tempdir().unwrap();
+    let open_profile =
+        |root: &Path| Workspace::with_profile(root.join("library"), root.join("pdf")).unwrap();
+
+    let mut workspace = open_profile(profile.path());
+    assert!(!workspace.pdf_dark_mode());
+
+    // Stage the toggle, then cancel: nothing changes.
+    prefix(&mut workspace, 's');
+    press(&mut workspace, KeyCode::Tab);
+    for _ in 0..3 {
+        press(&mut workspace, KeyCode::Char('j'));
+    }
+    let settings = text(&draw(&workspace, COLUMNS, ROWS));
+    assert!(settings.contains("❯ PDF dark mode"), "{settings}");
+    assert!(settings.contains("○ On"), "{settings}");
+    press(&mut workspace, KeyCode::Left);
+    assert!(text(&draw(&workspace, COLUMNS, ROWS)).contains("● On"));
+    assert!(!workspace.pdf_dark_mode());
+    press(&mut workspace, KeyCode::Esc);
+    assert!(!workspace.pdf_dark_mode());
+
+    // Apply it and confirm it persists for the same profile.
+    prefix(&mut workspace, 's');
+    press(&mut workspace, KeyCode::Tab);
+    for _ in 0..3 {
+        press(&mut workspace, KeyCode::Char('j'));
+    }
+    press(&mut workspace, KeyCode::Left);
+    press(&mut workspace, KeyCode::BackTab);
+    press(&mut workspace, KeyCode::BackTab);
+    press(&mut workspace, KeyCode::Enter);
+    assert!(workspace.pdf_dark_mode());
+    drop(workspace);
+    assert!(open_profile(profile.path()).pdf_dark_mode());
 }
 
 #[test]
@@ -1510,6 +1549,7 @@ fn settings_content_stops_at_the_first_and_last_controls() {
             (KeyCode::Char('k'), "Input mode"),
             (KeyCode::Char('j'), "Auto-copy text"),
             (KeyCode::Char('j'), "Open PDFs at"),
+            (KeyCode::Char('j'), "PDF dark mode"),
             (KeyCode::Char('j'), "Chat level"),
             (KeyCode::Left, "Chat level"),
             (KeyCode::Char('j'), "Reader sidebar"),
@@ -1625,6 +1665,7 @@ fn settings_marks_only_the_focused_general_row() {
         "Input mode",
         "Auto-copy text",
         "Open PDFs at",
+        "PDF dark mode",
         "Chat level",
         "Reader sidebar",
         "Default tab",
@@ -1634,6 +1675,7 @@ fn settings_marks_only_the_focused_general_row() {
         "Mode",
         "Auto-copy",
         "PDF",
+        "PDF dark",
         "Level",
         "Sidebar",
         "Tab",

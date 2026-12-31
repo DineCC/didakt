@@ -19,8 +19,8 @@ use super::{
     confirmation::{Confirmation, ConfirmedAction, DialogAction},
     keybindings::{
         ACTIONS_KEY, CLEAR_SAVED_FILTERS_KEY, EXPORT_KEY, INSERT_SOURCE_KEY, KEYBINDINGS_KEY,
-        NOTEBOOK_SOURCES_KEY, OPEN_NOTEBOOK_KEY, OPEN_QUEUE_KEY, PrefixInput, REMOVE_PAPER_KEY,
-        SETTINGS_KEY,
+        NOTEBOOK_SOURCES_KEY, OPEN_NOTEBOOK_KEY, OPEN_QUEUE_KEY, PDF_DARK_MODE_KEY, PrefixInput,
+        REMOVE_PAPER_KEY, SETTINGS_KEY,
     },
     notebook_sources::SourceLink,
     paper_side,
@@ -735,6 +735,15 @@ impl Workspace {
             'z' | 'u' => self.toggle_workspace_expansion(),
             'A' => self.open_about(),
             SETTINGS_KEY => self.open_settings(),
+            // In the chat pane prefix+d changes the explanation level; in
+            // the reader it toggles PDF dark mode.
+            PDF_DARK_MODE_KEY
+                if self.focus.get() == Focus::Content
+                    && self.browse.is_none()
+                    && self.reader.is_some() =>
+            {
+                self.toggle_pdf_dark_mode()
+            }
             KEYBINDINGS_KEY => self.open_shortcut_help(),
             OPEN_NOTEBOOK_KEY
                 if self.notebook.appended.is_some() && !self.direct_notebook_shortcut() =>
